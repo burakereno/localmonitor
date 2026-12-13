@@ -2,29 +2,6 @@ import AppKit
 import Combine
 import Foundation
 
-enum CleanRestartError: LocalizedError {
-    case unsafePath(String)
-    case removeFailed(String, String)
-
-    var errorDescription: String? {
-        switch self {
-        case .unsafePath(let path):
-            return "Unsafe cache path skipped: \(path)"
-        case .removeFailed(let path, let message):
-            return "Could not remove \(path): \(message)"
-        }
-    }
-}
-
-private struct RuntimeSessionSnapshot: Codable {
-    let bootID: UUID?
-    let startedAt: Date
-    let processStartedAt: Date?
-    let lastSeenRunningAt: Date?
-    let pid: Int32?
-    let observedPort: Int?
-}
-
 @MainActor
 final class LocalMonitorModel: ObservableObject {
     @Published private(set) var projects: [LocalProject]
@@ -47,22 +24,27 @@ final class LocalMonitorModel: ObservableObject {
     var maintenanceRequests: [UUID: UUID] = [:]
     var bulkStartGeneration = UUID()
     var groupStartRequests: [UUID: UUID] = [:]
+    var installationRoots: [UUID: URL] = [:]
+    var requirementChecks: [UUID: UUID] = [:]
     var installationTasks: [UUID: Task<Void, Never>] = [:]
     var nodeInstallationTasks: [UUID: Task<Void, Never>] = [:]
     var nodeInstaller = ProjectNodeInstaller()
     var automaticRestartTasks: [UUID: Task<Void, Never>] = [:]
     var restartBudgets: [UUID: ProjectRestartBudget] = [:]
     var dependencyInstallation = ProjectDependencyInstallation()
-    @Published private(set) var discoveredPorts: [DiscoveredPort] = []
+    @Published private(set) var discoveredPorts: [DiscoveredPort] = [] {
+        didSet { portIndex = PortIndex(discoveredPorts) }
+    }
+    private(set) var portIndex = PortIndex([])
+    private var lastObservations: [UUID: Date] = [:]
     @Published private(set) var pinnedPortNames: [Int: String] = [:]
     @Published private(set) var ignoredPorts: Set<Int> = []
-    @Published private var pendingKillPort: DiscoveredPort?
-    var pendingKillPortID: String? { pendingKillPort?.id }
+    var confirmExternalStop: (DiscoveredPort) -> Bool = { _ in false }
     @Published private(set) var cleanRestartStates: [UUID: CleanRestartState] = [:]
     @Published private(set) var cacheStates: [UUID: ProjectCacheState] = [:]
-    @Published private(set) var isRefreshing = false
-    @Published private(set) var lastUpdated: Date?
-    @Published private var operationError: String?
+    var isRefreshing: Bool { refreshCycle != nil }
+    private(set) var lastUpdated: Date?
+    @Published var operationError: String?
     @Published private var scanError: String?
     var lastError: String? { operationError ?? scanError ?? store.saveIssue ?? store.loadIssue }
     @Published private(set) var menuBarTitle = MenuBarTitle(
@@ -89,24 +71,29 @@ final class LocalMonitorModel: ObservableObject {
     let notificationService: NotificationService
     let processManager: ProjectProcessManager
     let defaults: UserDefaults
-    private let bootSession: SystemBootSession
+    private let sessions: RuntimeSessionStore
     private var refreshCycle: Task<Void, Never>?
     private struct RefreshRequest {
         let includesExternalPorts: Bool
         let completion: CheckedContinuation<[DiscoveredPort]?, Never>
     }
     private var refreshRequests: [RefreshRequest] = []
-    private var cleaningFolders: Set<String> = []
+    var cleaningFolders: Set<String> = []
     private var healthRefreshTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var cacheSizeTask: Task<Void, Never>?
+    private var cacheRequestID: UUID?
     private var projectPanel: NSOpenPanel?
     private var workspaceImportController: WorkspaceImportWindowController?
-    private var pendingBrowserOpens = Set<UUID>()
+    var pendingBrowserOpens = Set<UUID>()
     private var lastHealthStates: [UUID: HealthState] = [:]
     private var lastReadinessCheckDates: [UUID: Date] = [:]
+    private var probes: [UUID: (id: UUID, endpoint: URL?, pid: Int32?, birth: Date?, task: Task<HealthState, Never>)] = [:]
+    private var listenerScans: [Int: Task<[DiscoveredPort], Error>] = [:]
     private var readinessCheckIDs: [UUID: UUID] = [:]
     private var healthChecksEnabled: Bool
+    private let metadataIndex = ProjectMetadataIndex()
+    private var identityTask: Task<Void, Never>?
     private var lastProjectIdentityRefresh: Date?
     private let cacheSizeRefreshInterval: TimeInterval = 600
     private let readinessCheckRefreshInterval: TimeInterval = 12
@@ -142,10 +129,10 @@ final class LocalMonitorModel: ObservableObject {
             userDefaults: userDefaults, storageDirectoryURL: store.storageDirectoryURL?.appendingPathComponent("Managed Processes")
         )
         self.defaults = userDefaults
-        self.bootSession = bootSession
+        self.sessions = RuntimeSessionStore(defaults: userDefaults, bootSession: bootSession)
         let loadedLibrary = store.load()
         let library = Self.migrateLegacyCommandTemplates(in: loadedLibrary)
-        let savedRuntimeSessions = Self.loadRuntimeSessions(from: userDefaults, boot: bootSession)
+        let savedRuntimeSessions = sessions.load()
         self.projects = library.projects
         self.groups = library.groups
         self.pinnedPortNames = Self.loadPinnedPorts(from: userDefaults)
@@ -157,7 +144,7 @@ final class LocalMonitorModel: ObservableObject {
 
         for project in projects {
             if let snapshot = savedRuntimeSessions[project.id] {
-                runtimeStates[project.id] = Self.runtimeState(from: snapshot)
+                runtimeStates[project.id] = snapshot
             } else {
                 runtimeStates[project.id] = .stopped
             }
@@ -170,7 +157,6 @@ final class LocalMonitorModel: ObservableObject {
         }
 
         updateMenuBarTitle()
-        refreshBrowserHostnames()
         loadFailureHistory()
     }
 
@@ -194,13 +180,22 @@ final class LocalMonitorModel: ObservableObject {
         cancelAllReliabilityOperations()
         refreshTask?.cancel()
         refreshTask = nil
+        identityTask?.cancel()
+        identityTask = nil
+        cacheSizeTask?.cancel()
+        cacheRequestID = nil
+        cacheSizeTask = nil
+        iconCache.refreshSiteFavicons(for: [])
         refreshCycle?.cancel()
         refreshCycle = nil
         for request in refreshRequests { request.completion.resume(returning: nil) }
         refreshRequests.removeAll()
-        isRefreshing = false
         healthRefreshTask?.cancel()
         healthRefreshTask = nil
+        for probe in probes.values { probe.task.cancel() }
+        probes.removeAll()
+        for scan in listenerScans.values { scan.cancel() }
+        listenerScans.removeAll()
         readinessCheckIDs.removeAll()
     }
 
@@ -208,6 +203,11 @@ final class LocalMonitorModel: ObservableObject {
         if AppPreference.stopProjectsOnQuit {
             stopAllProjects()
         }
+        var latest = runtimeStates
+        for (id, date) in lastObservations where latest[id]?.observedPort != nil {
+            latest[id]?.lastSeenRunningAt = date
+        }
+        sessions.save(latest, projects: projects, preserveUnknown: store.loadIssue != nil)
         stop()
     }
 
@@ -215,12 +215,11 @@ final class LocalMonitorModel: ObservableObject {
         _ = await requestRefresh()
     }
 
-    private func requestRefresh(includingExternalPorts: Bool = false) async -> [DiscoveredPort]? {
+    func requestRefresh(includingExternalPorts: Bool = false) async -> [DiscoveredPort]? {
         guard !Task.isCancelled else { return nil }
         return await withCheckedContinuation { completion in
             refreshRequests.append(RefreshRequest(includesExternalPorts: includingExternalPorts, completion: completion))
             guard refreshCycle == nil else { return }
-            isRefreshing = true
             refreshCycle = Task {
                 guard !Task.isCancelled else { return }
                 while !refreshRequests.isEmpty {
@@ -231,7 +230,6 @@ final class LocalMonitorModel: ObservableObject {
                     if Task.isCancelled { return }
                 }
                 refreshCycle = nil
-                isRefreshing = false
             }
         }
     }
@@ -239,10 +237,9 @@ final class LocalMonitorModel: ObservableObject {
     private func refreshOnce(includingExternalPorts: Bool) async -> [DiscoveredPort]? {
         guard !Task.isCancelled else { return nil }
         var snapshot: [DiscoveredPort]?
-        refreshProjectNames()
-        refreshBrowserHostnames()
+        async let metadata = metadataIndex.refresh(projects)
         let completeLibrary = store.loadIssue == nil
-        iconCache.refreshFavicons(for: projects, pruneMissing: completeLibrary)
+        async let localIcons: Void = iconCache.refreshFavicons(for: projects, pruneMissing: completeLibrary)
         processManager.reconcile(projects: projects, pruneMissing: completeLibrary)
 
         do {
@@ -253,40 +250,43 @@ final class LocalMonitorModel: ObservableObject {
             let annotated = annotate(scanned, managedProjectIDsByPID: processManager.managedProjectIDsByPID())
             snapshot = annotated
             let showExternal = defaults.object(forKey: AppPreference.scanExternalPortsKey) as? Bool ?? true
-            discoveredPorts = applyPortPreferences(to: annotated.filter { port in
+            let visible = applyPortPreferences(to: annotated.filter { port in
                 (showExternal || port.isManaged) && !(port.projectId.map(processManager.isTerminating) ?? false)
             })
-            if let pendingKillPort, !discoveredPorts.contains(where: {
-                $0.id == pendingKillPort.id && $0.startedAt == pendingKillPort.startedAt && $0.projectId == pendingKillPort.projectId
-            }) { self.pendingKillPort = nil }
+            if scanError != nil { scanError = nil }
+            if discoveredPorts != visible { discoveredPorts = visible }
             reconcileRunningStates()
-            let faviconProjects = projects.filter { isProjectOnlineForGrouping($0) }.map { project in
+            let faviconProjects = projects.filter { runtimeStates[$0.id]?.observedPort != nil && isProjectOnlineForGrouping($0) }.map { project in
                 var destination = project
                 destination.port = runtimeState(for: project).observedPort ?? project.port
                 return destination
             }
-            iconCache.refreshSiteFavicons(for: faviconProjects)
+            await localIcons
+            guard !Task.isCancelled else { return nil }
+            iconCache.refreshSiteFavicons(for: faviconProjects, allowExternal: defaults.bool(forKey: AppPreference.externalIconsKey))
             if healthChecksEnabled, healthRefreshTask == nil, !Task.isCancelled {
                 healthRefreshTask = Task {
                     await refreshReadinessStates()
                     if !Task.isCancelled { healthRefreshTask = nil }
                 }
             }
-            if !healthChecksEnabled {
-                resetHealthStates()
-            }
             scheduleCacheStateRefresh()
-            await refreshProjectIdentities()
+            scheduleProjectIdentities()
             guard !Task.isCancelled else { return nil }
-            await logReader.rotateLargeLogs(at: projects.map { processManager.logURL(for: $0.id) })
-            await refreshSelectedLog()
-            guard !Task.isCancelled else { return nil }
-            scanError = nil
         } catch {
             guard !Task.isCancelled else { return nil }
-            scanError = error.localizedDescription
+            if scanError != error.localizedDescription { scanError = error.localizedDescription }
+            for project in projects where cleanRestartStates[project.id]?.phase == .checking {
+                let progress = cleanRestartStates[project.id]
+                setCleanRestartState(for: project, phase: .failed, message: error.localizedDescription,
+                                     progress: 1, operation: progress?.operation ?? .restart)
+            }
         }
 
+        applyMetadata(await metadata)
+        await logReader.rotateLargeLogs(at: projects.map { processManager.logURL(for: $0.id) })
+        await refreshSelectedLog()
+        guard !Task.isCancelled else { return nil }
         await refreshResourceMeasurements()
         guard !Task.isCancelled else { return nil }
         persistRuntimeSessions()
@@ -440,7 +440,13 @@ final class LocalMonitorModel: ObservableObject {
     }
 
     func removeProject(_ project: LocalProject) {
-        stopProject(project)
+        guard !processManager.isRunning(projectId: project.id), !processManager.isTerminating(project.id) else {
+            operationError = "Stop this project before removing it."
+            return
+        }
+        pendingBrowserOpens.remove(project.id)
+        cancelReliabilityOperations(for: project.id)
+        processManager.cancelPendingStart(for: project.id)
         processManager.removeLog(for: project.id)
         projects.removeAll { $0.id == project.id }
         discoveredPorts = annotate(discoveredPorts, managedProjectIDsByPID: processManager.managedProjectIDsByPID())
@@ -448,6 +454,7 @@ final class LocalMonitorModel: ObservableObject {
             groups[index].projectIDs.removeAll { $0 == project.id }
         }
         runtimeStates.removeValue(forKey: project.id)
+        lastObservations.removeValue(forKey: project.id)
         projectIdentities.removeValue(forKey: project.id)
         projectBrowserHostnames.removeValue(forKey: project.id)
         healthStates.removeValue(forKey: project.id)
@@ -468,125 +475,6 @@ final class LocalMonitorModel: ObservableObject {
         updateMenuBarTitle()
     }
 
-    func startProject(_ project: LocalProject, recordsUsage: Bool = true,
-                      withDependencies: Bool = true, prechecked: PreflightResult? = nil) async {
-        guard projects.contains(where: { $0.id == project.id }), !Task.isCancelled else { return }
-        stopVerificationTasks.removeValue(forKey: project.id)?.cancel()
-        if recordsUsage {
-            resetAutomaticRestarts(for: project.id)
-            recordProjectUse(project)
-        }
-
-        if isInstallingDependencies(for: project) || isInstallingNode(for: project)
-            || cleaningFolders.contains(project.folderURL.resolvingSymlinksInPath().standardizedFileURL.path) { return }
-
-        let state = runtimeState(for: project)
-        if state.status == .running || state.status == .warmingUp || state.status == .responseDelayed || state.status == .starting || state.status == .portMismatch || state.status == .noPort || state.status == .noResponse {
-            return
-        }
-
-        if withDependencies, !project.reliability.dependencyProjectIDs.isEmpty || !project.reliability.composeServices.isEmpty {
-            await startDependencyChain(for: project)
-            return
-        }
-
-        guard projectLaunchRequests[project.id] == nil else { return }
-        let request = UUID()
-        projectLaunchRequests[project.id] = request
-        defer {
-            if projectLaunchRequests[project.id] == request {
-                projectLaunchRequests.removeValue(forKey: project.id)
-                preflightTasks.removeValue(forKey: project.id)
-                if Task.isCancelled { pendingBrowserOpens.remove(project.id) }
-                if Task.isCancelled, runtimeStates[project.id]?.status == .starting,
-                   !processManager.isRunning(projectId: project.id) {
-                    setState(for: project.id, status: .stopped)
-                }
-            }
-        }
-
-        if processManager.isTerminating(project.id) {
-            let stopped = await processManager.waitForTermination(of: project.id)
-            guard !Task.isCancelled, projectLaunchRequests[project.id] == request else { return }
-            guard stopped else {
-                operationError = "The previous process is still running."
-                return
-            }
-            guard let snapshot = await requestRefresh(includingExternalPorts: true),
-                  !Task.isCancelled, projectLaunchRequests[project.id] == request else { return }
-            if let conflict = snapshot.first(where: { $0.port == project.port && $0.projectId != project.id }) {
-                setState(for: project.id, status: .portBusy, message: "\(conflict.displayOwner) owns port \(project.port).")
-                return
-            }
-            if let owner = snapshot.first(where: { $0.projectId == project.id && !$0.isManaged }),
-               !discoveredPorts.contains(where: { $0.id == owner.id }) {
-                operationError = "A process is still running for this project."
-                return
-            }
-        }
-        if let owner = matchingProjectPortOwner(for: project) {
-            if project.openAfterStart { pendingBrowserOpens.insert(project.id) }
-            markRunning(project, owner: owner)
-            await checkReadiness(for: project, force: true)
-            return
-        }
-
-        if let owner = matchingProjectProcessOwner(for: project) {
-            markPortMismatch(project, owner: owner)
-            return
-        }
-
-        guard conflictOwner(for: project) == nil else {
-            setState(
-                for: project.id,
-                status: .portBusy,
-                message: "Port \(project.port) is already in use."
-            )
-            return
-        }
-
-        let preflight: PreflightResult
-        setState(for: project.id, status: .starting, message: "Checking launch requirements…")
-        if let prechecked { preflight = prechecked } else {
-            let checker = preflightChecker
-            let task = Task { await checker.check(project) }
-            preflightTasks[project.id] = task
-            preflight = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-        }
-        guard !Task.isCancelled, projectLaunchRequests[project.id] == request,
-              projects.contains(where: { $0.id == project.id }) else { return }
-        preflightResults[project.id] = preflight
-        if !preflight.isClear {
-            setState(for: project.id, status: .crashed, message: preflight.summary)
-            notificationService.notify(title: "\(project.displayName) blocked", body: preflight.summary)
-            return
-        }
-
-        setState(
-            for: project.id,
-            status: .starting,
-            ownership: .managed,
-            message: project.resolvedCommand
-        )
-
-        if project.openAfterStart { pendingBrowserOpens.insert(project.id) }
-        do {
-            try await processManager.start(project: project, launchEnvironment: preflight.launchEnvironment)
-        } catch is CancellationError {
-            if projectLaunchRequests[project.id] == request { pendingBrowserOpens.remove(project.id) }
-            return
-        } catch {
-            guard projectLaunchRequests[project.id] == request else { return }
-            pendingBrowserOpens.remove(project.id)
-            setState(for: project.id, status: .crashed, message: error.localizedDescription)
-            return
-        }
-
-        try? await Task.sleep(nanoseconds: 900_000_000)
-        guard !Task.isCancelled, projectLaunchRequests[project.id] == request else { return }
-        await refresh()
-    }
-
     private func openBrowserIfReady(for project: LocalProject) {
         guard runtimeStates[project.id]?.status == .running,
               pendingBrowserOpens.remove(project.id) != nil, project.openAfterStart else { return }
@@ -597,11 +485,26 @@ final class LocalMonitorModel: ObservableObject {
         stopProject(project, schedulesVerification: true)
     }
 
-    func cancelMaintenance(for id: UUID) {
-        if maintenanceRequests.removeValue(forKey: id) != nil { cleanRestartStates.removeValue(forKey: id) }
+    func clearMaintenanceFailure(for id: UUID) {
+        if cleanRestartStates[id]?.phase == .failed { cleanRestartStates.removeValue(forKey: id) }
     }
 
-    private func stopProject(_ project: LocalProject, schedulesVerification: Bool) {
+    private func finishMaintenanceRequest(_ request: UUID, for id: UUID) {
+        guard maintenanceRequests[id] == request else { return }
+        maintenanceRequests.removeValue(forKey: id)
+        if Task.isCancelled, cleanRestartStates[id]?.isActive == true {
+            cleanRestartStates.removeValue(forKey: id)
+        }
+    }
+
+    func cancelMaintenance(for id: UUID) {
+        if maintenanceRequests.removeValue(forKey: id) != nil || cleanRestartStates[id]?.phase == .checking {
+            cleanRestartStates.removeValue(forKey: id)
+        }
+    }
+
+    @discardableResult
+    private func stopProject(_ project: LocalProject, schedulesVerification: Bool) -> Bool {
         pendingBrowserOpens.remove(project.id)
         cancelReliabilityOperations(for: project.id)
         if processManager.isRunning(projectId: project.id) || processManager.isStarting(projectId: project.id) {
@@ -610,11 +513,14 @@ final class LocalMonitorModel: ObservableObject {
                   processManager.projectId(containing: owner.pid) == nil,
                   Self.externalOwner(of: discoveredPorts.filter { $0.pid == owner.pid }, byFolder: projectsByFolder)?.id == project.id,
                   let startedAt = owner.startedAt, ProcessTree.startDate(of: owner.pid) == startedAt {
+            guard confirmExternalStop(owner),
+                  ProcessTree.startDate(of: owner.pid) == startedAt,
+                  discoveredPorts.contains(owner) else { return false }
             processManager.beginTermination(pid: owner.pid, startedAt: startedAt, for: project.id)
         } else if discoveredPorts.contains(where: { $0.projectId == project.id }) {
             operationError = "Could not identify a single process to stop. Check the project's ports."
             if schedulesVerification { Task { await refresh() } }
-            return
+            return false
         }
 
         operationError = nil
@@ -631,6 +537,7 @@ final class LocalMonitorModel: ObservableObject {
                 await self.verifyStopped(project)
             }
         }
+        return true
     }
 
     private func verifyStopped(_ project: LocalProject) async {
@@ -650,17 +557,16 @@ final class LocalMonitorModel: ObservableObject {
         }
 
         // A newly discovered listener may belong to a later launch. Only report its state.
-        if owner.port == project.port { markRunning(project, owner: owner) }
-        else { markPortMismatch(project, owner: owner) }
+        markRunning(project, owner: owner)
         appendLog(projectId: project.id, text: "A process is listening on \(owner.port) after Stop.")
 
         persistRuntimeSessions()
         updateMenuBarTitle()
     }
 
-    func restartProject(_ project: LocalProject) async {
-        guard !isInstallingDependencies(for: project), !isInstallingNode(for: project),
-              projects.contains(where: { $0.id == project.id }) else { return }
+    func restartProject(_ input: LocalProject) async {
+        guard !Task.isCancelled, let project = projects.first(where: { $0.id == input.id }),
+              !isInstallingDependencies(for: project), !isInstallingNode(for: project) else { return }
         resetAutomaticRestarts(for: project.id)
         guard cleanRestartStates[project.id]?.isActive != true else { return }
         recordProjectUse(project)
@@ -674,10 +580,13 @@ final class LocalMonitorModel: ObservableObject {
             keepsOnlineGroup: keepOnlineGroup,
             operation: .restart
         )
-        stopProject(project, schedulesVerification: false)
+        guard stopProject(project, schedulesVerification: false) else {
+            cleanRestartStates.removeValue(forKey: project.id)
+            return
+        }
         let request = UUID()
         maintenanceRequests[project.id] = request
-        defer { if maintenanceRequests[project.id] == request { maintenanceRequests.removeValue(forKey: project.id) } }
+        defer { finishMaintenanceRequest(request, for: project.id) }
         guard await canContinueMaintenance(for: project, request: request, operation: .restart) else { return }
         setCleanRestartState(
             for: project,
@@ -689,31 +598,50 @@ final class LocalMonitorModel: ObservableObject {
         )
         await startProject(project, recordsUsage: false)
         guard maintenanceRequests[project.id] == request, !Task.isCancelled else { return }
+        setCleanRestartState(for: project, phase: .checking, message: "Waiting for the project port…",
+                             progress: 0.85, keepsOnlineGroup: keepOnlineGroup, operation: .restart)
+        updateRestartProgress(for: project)
+    }
 
-        let state = runtimeState(for: project)
-        guard state.status == .starting || state.status == .running || state.status == .warmingUp || state.status == .responseDelayed || state.status == .portMismatch || state.status == .noPort else {
-            let message = state.lastMessage ?? "Project did not start."
-            setCleanRestartState(
-                for: project,
-                phase: .failed,
-                message: message,
-                progress: 1,
-                keepsOnlineGroup: false,
-                operation: .restart
-            )
-            clearCleanRestartStateLater(for: project.id)
+    private func updateRestartProgress(for project: LocalProject) {
+        guard var progress = cleanRestartStates[project.id], progress.phase == .checking else { return }
+        if let scanError {
+            setCleanRestartState(for: project, phase: .failed, message: scanError, progress: 1,
+                                 operation: progress.operation)
             return
         }
-
-        setCleanRestartState(
-            for: project,
-            phase: .done,
-            message: "Restarted",
-            progress: 1,
-            keepsOnlineGroup: keepOnlineGroup,
-            operation: .restart
-        )
-        clearCleanRestartStateLater(for: project.id)
+        let state = runtimeState(for: project)
+        switch state.status {
+        case .starting:
+            return
+        case .warmingUp, .responseDelayed:
+            progress.message = state.lastMessage ?? "Waiting for an HTTP response…"
+            progress.progress = 0.92
+        case .running where state.observedPort == project.port && state.ownership == .managed:
+            if healthChecksEnabled {
+                switch healthStates[project.id] {
+                case .healthy: break
+                case .warning(let code, _):
+                    progress.phase = .failed
+                    progress.message = "The server returned HTTP \(code). Check the health path."
+                default: return
+                }
+            }
+            if progress.phase != .failed {
+                progress.phase = .done
+                progress.message = progress.operation == .restart ? "Restarted" : "Cache cleaned"
+            }
+        default:
+            progress.phase = .failed
+            progress.message = state.status == .running ? "Another process owns the project port." :
+                (state.lastMessage ?? "The project did not start. Check its logs.")
+        }
+        if !progress.isActive {
+            progress.progress = 1
+            progress.keepsOnlineGroup = false
+        }
+        if cleanRestartStates[project.id] != progress { cleanRestartStates[project.id] = progress }
+        if progress.phase == .done { clearCleanRestartStateLater(for: project.id) }
     }
 
     private func canContinueMaintenance(for project: LocalProject, request: UUID, operation: ProjectOperationKind) async -> Bool {
@@ -755,9 +683,9 @@ final class LocalMonitorModel: ObservableObject {
         return false
     }
 
-    func cleanRestartProject(_ project: LocalProject) async {
-        guard project.kind.supportsCleanRestart, !isInstallingDependencies(for: project), !isInstallingNode(for: project),
-              projects.contains(where: { $0.id == project.id }) else { return }
+    func cleanRestartProject(_ input: LocalProject, includingBuildOutput: Bool = false) async {
+        guard !Task.isCancelled, let project = projects.first(where: { $0.id == input.id && $0.path == input.path }) else { return }
+        guard project.kind.supportsCleanRestart, !isInstallingDependencies(for: project), !isInstallingNode(for: project) else { return }
         guard cleanRestartStates[project.id]?.isActive != true else { return }
         recordProjectUse(project)
 
@@ -772,11 +700,14 @@ final class LocalMonitorModel: ObservableObject {
                 keepsOnlineGroup: keepOnlineGroup
             )
             appendLog(projectId: project.id, text: "Cache clean: stopping project.")
-            stopProject(project, schedulesVerification: false)
+            guard stopProject(project, schedulesVerification: false) else {
+                cleanRestartStates.removeValue(forKey: project.id)
+                return
+            }
         }
         let request = UUID()
         maintenanceRequests[project.id] = request
-        defer { if maintenanceRequests[project.id] == request { maintenanceRequests.removeValue(forKey: project.id) } }
+        defer { finishMaintenanceRequest(request, for: project.id) }
         guard await canContinueMaintenance(for: project, request: request, operation: .cacheClean) else { return }
 
         setCleanRestartState(
@@ -788,14 +719,14 @@ final class LocalMonitorModel: ObservableObject {
         )
 
         do {
-            let removedPaths = try await removeCleanCaches(for: project)
+            let removedPaths = try await removeCleanCaches(for: project, includingBuildOutput: includingBuildOutput)
             guard maintenanceRequests[project.id] == request, !Task.isCancelled else { return }
             if removedPaths.isEmpty {
                 appendLog(projectId: project.id, text: "Cache clean: no cache folders found.")
             } else {
                 appendLog(projectId: project.id, text: "Cache clean: removed \(removedPaths.joined(separator: ", ")).")
             }
-            await refreshCacheState(for: project, force: true)
+            await refreshSharedCache(for: project)
         } catch {
             guard maintenanceRequests[project.id] == request, !Task.isCancelled else { return }
             setCleanRestartState(
@@ -836,73 +767,16 @@ final class LocalMonitorModel: ObservableObject {
         )
         await startProject(project, recordsUsage: false)
         guard maintenanceRequests[project.id] == request, !Task.isCancelled else { return }
-
-        if healthChecksEnabled {
-            setCleanRestartState(
-                for: project,
-                phase: .checking,
-                message: "Waiting for response",
-                progress: 0.9,
-                keepsOnlineGroup: keepOnlineGroup
-            )
-            await checkReadiness(for: project, force: true)
-            guard maintenanceRequests[project.id] == request, !Task.isCancelled else { return }
-        }
-
-        let state = runtimeState(for: project)
-        guard state.status == .starting || state.status == .running || state.status == .warmingUp || state.status == .responseDelayed || state.status == .portMismatch || state.status == .noPort else {
-            let message = state.lastMessage ?? "Project did not start."
-            setCleanRestartState(
-                for: project,
-                phase: .failed,
-                message: message,
-                progress: 1,
-                keepsOnlineGroup: false
-            )
-            appendLog(projectId: project.id, text: "Cache clean restart failed: \(message)")
-            clearCleanRestartStateLater(for: project.id)
-            return
-        }
-
-        setCleanRestartState(
-            for: project,
-            phase: .done,
-            message: "Cache cleaned",
-            progress: 1,
-            keepsOnlineGroup: keepOnlineGroup
-        )
-        appendLog(projectId: project.id, text: "Cache clean complete.")
-        clearCleanRestartStateLater(for: project.id)
-    }
-
-    func startAllProjects() async {
-        let generation = bulkStartGeneration
-        for project in projects {
-            guard generation == bulkStartGeneration, !Task.isCancelled else { return }
-            await startProject(project, recordsUsage: false)
-        }
-    }
-
-    func startAutoStartProjects() async {
-        let generation = bulkStartGeneration
-        for project in projects where project.autoStart {
-            guard generation == bulkStartGeneration, !Task.isCancelled else { return }
-            await startProject(project, recordsUsage: false)
-        }
-    }
-
-    func startAutoStartGroups() async {
-        let generation = bulkStartGeneration
-        for group in groups where group.autoStart {
-            guard generation == bulkStartGeneration, !Task.isCancelled else { return }
-            await startGroup(group)
-        }
+        setCleanRestartState(for: project, phase: .checking, message: "Waiting for the project port…",
+                             progress: 0.85, keepsOnlineGroup: keepOnlineGroup, operation: .cacheClean)
+        updateRestartProgress(for: project)
     }
 
     func stopAllProjects() {
         pendingBrowserOpens.removeAll()
         let pending = Set(dependencyLaunchTasks.keys).union(projectLaunchRequests.keys).union(maintenanceRequests.keys)
         cancelAllReliabilityOperations()
+        cleanRestartStates.removeAll()
         let stoppedProjectIDs = processManager.stopAll().union(pending)
         discoveredPorts.removeAll { $0.projectId.map(stoppedProjectIDs.contains) == true }
         for project in projects where stoppedProjectIDs.contains(project.id) {
@@ -914,19 +788,6 @@ final class LocalMonitorModel: ObservableObject {
     }
 
     func requestKillPort(_ port: DiscoveredPort) async {
-        if AppPreference.safeKill, port.safety != .normal,
-           (pendingKillPort?.id != port.id || pendingKillPort?.startedAt != port.startedAt
-            || pendingKillPort?.projectId != port.projectId) {
-            pendingKillPort = port
-            return
-        }
-
-        await killPort(port)
-    }
-
-    func killPort(_ port: DiscoveredPort) async {
-        pendingKillPort = nil
-
         guard let startedAt = port.startedAt else {
             operationError = "Could not verify the identity of the process on port \(port.port)."
             return
@@ -949,6 +810,8 @@ final class LocalMonitorModel: ObservableObject {
             return
         }
 
+        guard confirmExternalStop(port) else { return }
+        guard discoveredPorts.contains(port), processManager.projectId(containing: port.pid) == nil else { return }
         do {
             try await portKiller.stop(pid: port.pid, startedAt: startedAt)
             operationError = nil
@@ -1070,6 +933,16 @@ final class LocalMonitorModel: ObservableObject {
         updatePort(for: project, port: observedPort)
     }
 
+    func saveLaunchSettings(for project: LocalProject, command: String, hostname: String, healthPath: String) {
+        guard let hostname = LocalHostname.normalize(hostname),
+              !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        updateProject(project) {
+            $0.commandTemplate = command
+            $0.hostname = hostname
+            $0.healthPath = healthPath.isEmpty ? "/" : healthPath
+        }
+    }
+
     func updateCommandTemplate(for project: LocalProject, command: String) {
         updateProject(project) { mutable in
             mutable.commandTemplate = command
@@ -1174,6 +1047,7 @@ final class LocalMonitorModel: ObservableObject {
     }
 
     func removeWorkspaceGroup(_ group: WorkspaceGroup) {
+        groupStartRequests.removeValue(forKey: group.id)
         groups.removeAll { $0.id == group.id }
         persist()
     }
@@ -1200,23 +1074,6 @@ final class LocalMonitorModel: ObservableObject {
             groups[index].projectIDs.removeAll { $0 == project.id }
         }
         persist()
-    }
-
-    func startGroup(_ group: WorkspaceGroup) async {
-        let request = UUID(), generation = bulkStartGeneration
-        groupStartRequests[group.id] = request
-        defer { if groupStartRequests[group.id] == request { groupStartRequests.removeValue(forKey: group.id) } }
-        for project in projects where group.projectIDs.contains(project.id) {
-            guard groupStartRequests[group.id] == request, generation == bulkStartGeneration, !Task.isCancelled else { return }
-            await startProject(project, recordsUsage: false)
-        }
-    }
-
-    func stopGroup(_ group: WorkspaceGroup) {
-        groupStartRequests.removeValue(forKey: group.id)
-        for project in projects where group.projectIDs.contains(project.id) {
-            stopProject(project)
-        }
     }
 
     var quickLaunchProjects: [LocalProject] {
@@ -1295,15 +1152,11 @@ final class LocalMonitorModel: ObservableObject {
 
     func runtimeState(for project: LocalProject) -> ProjectRuntimeState {
         var state = runtimeStates[project.id] ?? .stopped
+        if state.status == .crashed, let listener = matchingProjectProcessOwner(for: project), listener.port != project.port {
+            state.ownershipWarning = "Another listener uses this folder. Check port \(listener.port) before restarting."
+        }
 
-        if
-            state.status != .running,
-            state.status != .starting,
-            state.status != .portMismatch,
-            state.status != .noPort,
-            state.status != .noResponse,
-            let owner = conflictOwner(for: project)
-        {
+        if [.stopped, .portBusy, .crashed].contains(state.status), let owner = conflictOwner(for: project) {
             state.status = .portBusy
             state.pid = owner.pid
             state.lastMessage = "\(owner.displayOwner) owns port \(project.port)"
@@ -1316,9 +1169,9 @@ final class LocalMonitorModel: ObservableObject {
         runtimeStates[project.id]?.logs ?? []
     }
 
-    func clearLogs(for project: LocalProject) {
+    func clearLogs(for project: LocalProject, includingArchive: Bool = true) {
         logRevision &+= 1
-        processManager.clearLog(for: project.id)
+        processManager.clearLog(for: project.id, includingArchive: includingArchive)
         var state = runtimeStates[project.id] ?? .stopped
         state.logs.removeAll()
         runtimeStates[project.id] = state
@@ -1328,7 +1181,8 @@ final class LocalMonitorModel: ObservableObject {
         Task {
             let url = processManager.logLocation(for: project.id)
             let lines = await logReader.lines(at: url) ?? logs(for: project)
-            copyToPasteboard(lines.joined(separator: "\n"))
+            let safe = await Task.detached(priority: .utility) { LogRedaction.redact(lines.joined(separator: "\n")) }.value
+            copyToPasteboard(safe)
         }
     }
 
@@ -1336,98 +1190,18 @@ final class LocalMonitorModel: ObservableObject {
         let displayModeRaw = defaults.string(forKey: MenuBarDisplayMode.storageKey)
         let displayMode = displayModeRaw.flatMap(MenuBarDisplayMode.init(rawValue:)) ?? .count
         let running = projects.filter {
-            let status = runtimeState(for: $0).status
+            let status = runtimeStates[$0.id]?.status
             return status == .running || status == .warmingUp || status == .responseDelayed
         }.count
-        let externalCount = AppPreference.showExternalInMenuBar ? externalPorts.count : 0
+        let externalCount = AppPreference.showExternalInMenuBar ? portIndex.externalCount : 0
 
-        menuBarTitle = MenuBarTitle(
+        let title = MenuBarTitle(
             runningCount: running,
             totalCount: projects.count,
             externalCount: externalCount,
             displayMode: displayMode
         )
-    }
-
-    var externalPorts: [DiscoveredPort] {
-        primaryVisiblePorts.filter { !$0.isManaged }
-    }
-
-    var visiblePorts: [DiscoveredPort] {
-        discoveredPorts.filter { !$0.isIgnored }
-    }
-
-    var primaryVisiblePorts: [DiscoveredPort] {
-        visiblePorts.filter { port in
-            !port.isManaged && (port.pinnedName != nil || !port.isSystemOrEmulatorPort)
-        }
-    }
-
-    var systemVisiblePorts: [DiscoveredPort] {
-        visiblePorts.filter { port in
-            !port.isManaged && port.pinnedName == nil && port.isSystemOrEmulatorPort
-        }
-    }
-
-    var visiblePortGroups: [DiscoveredPortGroup] {
-        Self.groupPorts(primaryVisiblePorts)
-    }
-
-    var systemPortGroups: [DiscoveredPortGroup] {
-        Self.groupPorts(systemVisiblePorts)
-    }
-
-    var pinnedPorts: [DiscoveredPort] {
-        visiblePorts.filter { $0.pinnedName != nil }
-    }
-
-    static func groupPorts(_ ports: [DiscoveredPort]) -> [DiscoveredPortGroup] {
-        let grouped = Dictionary(grouping: ports, by: groupKey(for:))
-
-        return grouped.compactMap { key, groupedPorts in
-            guard let primary = primaryPort(in: groupedPorts) else { return nil }
-            let sortedPorts = groupedPorts.sorted { lhs, rhs in
-                if lhs.port == rhs.port { return lhs.pid < rhs.pid }
-                return lhs.port < rhs.port
-            }
-
-            return DiscoveredPortGroup(
-                key: key,
-                title: primary.displayOwner,
-                primaryPort: primary,
-                ports: sortedPorts
-            )
-        }
-        .sorted { lhs, rhs in
-            if lhs.primaryPort.port == rhs.primaryPort.port {
-                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-            }
-            return lhs.primaryPort.port < rhs.primaryPort.port
-        }
-    }
-
-    func conflictOwner(for project: LocalProject) -> DiscoveredPort? {
-        discoveredPorts.first { port in
-            port.port == project.port && port.projectId != project.id
-        }
-    }
-
-    private func matchingProjectPortOwner(for project: LocalProject) -> DiscoveredPort? {
-        discoveredPorts.first { port in
-            port.port == project.port && port.projectId == project.id
-        }
-    }
-
-    private func matchingProjectProcessOwner(for project: LocalProject) -> DiscoveredPort? {
-        matchingProjectPortOwner(for: project) ?? discoveredPorts.first { $0.projectId == project.id }
-    }
-
-    static func externalProcessToStop(for project: LocalProject, in ports: [DiscoveredPort]) -> DiscoveredPort? {
-        let listeners = ports.filter { $0.projectId == project.id && !$0.isManaged }
-        let expected = listeners.filter { $0.port == project.port }
-        let candidates = expected.isEmpty ? listeners : expected
-        guard Set(candidates.map(\.pid)).count == 1 else { return nil }
-        return candidates.first
+        if menuBarTitle != title { menuBarTitle = title }
     }
 
     private func projectIsRunningOrStarting(_ project: LocalProject) -> Bool {
@@ -1457,33 +1231,19 @@ final class LocalMonitorModel: ObservableObject {
         }
     }
 
-    private var projectsByFolder: [String: [LocalProject]] {
-        Dictionary(grouping: projects) { $0.folderURL.resolvingSymlinksInPath().standardizedFileURL.path }
-    }
-
-    static func externalOwner(of listeners: [DiscoveredPort], byFolder: [String: [LocalProject]]) -> LocalProject? {
-        guard let directory = listeners.first?.workingDirectory else { return nil }
-        var folder = URL(fileURLWithPath: directory).resolvingSymlinksInPath().standardizedFileURL
-        while true {
-            if let profiles = byFolder[folder.path] {
-                if profiles.count == 1 { return profiles[0] }
-                let ports = Set(listeners.map(\.port))
-                let matching = profiles.filter { ports.contains($0.port) }
-                return matching.count == 1 ? matching[0] : nil
-            }
-            if folder.path == "/" { return nil }
-            let parent = folder.deletingLastPathComponent()
-            guard !parent.path.isEmpty, parent.path != folder.path else { return nil }
-            folder = parent
-        }
-    }
-
     private func updateProject(_ project: LocalProject, mutate: (inout LocalProject) -> Void) {
         guard let index = projects.firstIndex(where: { $0.id == project.id }) else { return }
         let previous = projects[index]
-        mutate(&projects[index])
-        if previous.path != projects[index].path || previous.port != projects[index].port || previous.commandTemplate != projects[index].commandTemplate
-            || previous.packageManager != projects[index].packageManager || previous.reliability != projects[index].reliability {
+        var updated = previous
+        mutate(&updated)
+        guard updated != previous else { return }
+        updated.updatedAt = Date()
+        projects[index] = updated
+        if previous.path != updated.path || previous.port != updated.port || previous.commandTemplate != updated.commandTemplate
+            || previous.packageManager != updated.packageManager || previous.reliability != updated.reliability
+            || previous.kind != updated.kind || previous.healthURL != updated.healthURL {
+            clearMaintenanceFailure(for: project.id)
+            preflightResults.removeValue(forKey: project.id)
             pendingBrowserOpens.remove(project.id)
             cancelReliabilityOperations(for: project.id)
             processManager.cancelPendingStart(for: project.id)
@@ -1491,41 +1251,35 @@ final class LocalMonitorModel: ObservableObject {
                 runtimeStates[project.id] = .stopped
             }
         }
-        if previous.healthURL != projects[index].healthURL || previous.path != projects[index].path {
+        if previous.kind != updated.kind || previous.path != updated.path {
+            cacheStates.removeValue(forKey: project.id)
+        }
+        if previous.healthURL != updated.healthURL || previous.path != updated.path {
             invalidateReadinessCheck(for: project.id)
             runtimeStates[project.id]?.readiness = ProjectReadinessState()
             healthStates[project.id] = .unknown
         }
-        projects[index].updatedAt = Date()
         persist()
         updateMenuBarTitle()
         Task { await refresh() }
     }
 
-    private func refreshProjectNames() {
-        var didChange = false
-
+    private func applyMetadata(_ entries: [String: ProjectMetadataIndex.Entry]) {
+        guard !Task.isCancelled else { return }
+        var updated = projects
+        var hosts: [UUID: [String]] = [:]
         for index in projects.indices {
-            let nameFolder = projects[index].workspaceRootPath.map { URL(fileURLWithPath: $0) } ?? projects[index].folderURL
-            guard let detectedName = ProjectDetector.packageName(in: nameFolder) else {
-                continue
+            let project = projects[index]
+            hosts[project.id] = entries[project.path]?.hosts ?? []
+            if let name = entries[project.workspaceRootPath ?? project.path]?.name, name != project.name {
+                updated[index].name = name
+                updated[index].updatedAt = Date()
             }
-            guard projects[index].name != detectedName else { continue }
-
-            projects[index].name = detectedName
-            projects[index].updatedAt = Date()
-            didChange = true
         }
-
-        if didChange {
+        if projects != updated {
+            projects = updated
             persist()
         }
-    }
-
-    private func refreshBrowserHostnames() {
-        let hosts = Dictionary(uniqueKeysWithValues: projects.map {
-            ($0.id, LocalHostname.detectedHosts(in: $0.folderURL))
-        })
         if hosts != projectBrowserHostnames { projectBrowserHostnames = hosts }
     }
 
@@ -1548,6 +1302,7 @@ final class LocalMonitorModel: ObservableObject {
 
     private func clearCleanRestartStateLater(for projectId: UUID) {
         let completed = cleanRestartStates[projectId]
+        guard completed?.phase != .failed else { return }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_600_000_000)
             guard let self, self.cleanRestartStates[projectId] == completed else { return }
@@ -1555,95 +1310,87 @@ final class LocalMonitorModel: ObservableObject {
         }
     }
 
-    private func scheduleCacheStateRefresh(force: Bool = false) {
-        let cacheProjects = projects.filter { $0.kind.supportsCleanRestart }
-        guard !cacheProjects.isEmpty else {
-            cacheStates.removeAll()
-            return
-        }
+    private struct CacheKey: Hashable {
+        let path: String
+        let kind: ProjectKind
 
-        if !force, cacheSizeTask != nil {
-            return
-        }
-
-        if force {
-            cacheSizeTask?.cancel()
-        }
-
-        cacheSizeTask = Task { [weak self, cacheProjects] in
-            await self?.refreshCacheStates(for: cacheProjects, force: force)
+        init(_ project: LocalProject) {
+            path = project.folderURL.standardizedFileURL.path
+            kind = project.kind
         }
     }
 
-    private func refreshCacheStates(for cacheProjects: [LocalProject], force: Bool) async {
-        defer { cacheSizeTask = nil }
-
-        let validIDs = Set(projects.map(\.id))
-        cacheStates = cacheStates.filter { validIDs.contains($0.key) }
-
-        for project in cacheProjects {
-            if Task.isCancelled { return }
-            await refreshCacheState(for: project, force: force)
-        }
-    }
-
-    private func refreshCacheState(for project: LocalProject, force: Bool) async {
-        guard project.kind.supportsCleanRestart else { return }
-        guard projects.contains(where: { $0.id == project.id }) else { return }
-
-        if
-            !force,
-            let cacheState = cacheStates[project.id],
-            Date().timeIntervalSince(cacheState.updatedAt) < cacheSizeRefreshInterval
-        {
-            return
-        }
-
-        let bytes = await cacheSize(for: project)
-        guard projects.contains(where: { $0.id == project.id }) else { return }
-
-        cacheStates[project.id] = ProjectCacheState(
-            bytes: bytes,
-            limitBytes: project.kind.cacheSizeLimitBytes,
-            updatedAt: Date()
-        )
-    }
-
-    private func cacheSize(for project: LocalProject) async -> Int64 {
-        let rootPath = URL(fileURLWithPath: project.path, isDirectory: true)
-            .standardizedFileURL
-            .path
-        let relativePaths = project.kind.cleanCacheRelativePaths
-
-        return await Task.detached(priority: .utility) {
-            let fileManager = FileManager.default
-            var total: Int64 = 0
-
-            for relativePath in relativePaths {
-                let cacheURL = URL(fileURLWithPath: rootPath, isDirectory: true)
-                    .appendingPathComponent(relativePath)
-                    .standardizedFileURL
-
-                guard
-                    ProjectCacheCleaner.contains(cacheURL, in: project.folderURL),
-                    fileManager.fileExists(atPath: cacheURL.path)
-                else {
-                    continue
-                }
-
-                total += Self.itemSize(at: cacheURL, fileManager: fileManager)
+    private func scheduleCacheStateRefresh() {
+        guard cacheSizeTask == nil else { return }
+        let now = Date()
+        var pending = Set<CacheKey>()
+        for project in projects where project.kind.supportsCleanRestart {
+            if let cached = cacheStates[project.id], now.timeIntervalSince(cached.updatedAt) < cacheSizeRefreshInterval {
+                continue
             }
-
-            return total
-        }.value
+            pending.insert(CacheKey(project))
+        }
+        guard !pending.isEmpty else { return }
+        let request = UUID()
+        cacheRequestID = request
+        cacheSizeTask = Task(priority: .utility) { [weak self] in
+            defer {
+                if self?.cacheRequestID == request {
+                    self?.cacheSizeTask = nil
+                    self?.cacheRequestID = nil
+                }
+            }
+            var results: [CacheKey: ProjectCacheState] = [:]
+            for key in pending {
+                guard !Task.isCancelled else { return }
+                results[key] = await Self.measureCache(for: key)
+            }
+            guard !Task.isCancelled, self?.cacheRequestID == request else { return }
+            self?.applyCacheSizes(results)
+        }
     }
 
-    private func removeCleanCaches(for project: LocalProject) async throws -> [String] {
+    private func refreshSharedCache(for project: LocalProject) async {
+        // A measurement started before cleanup must not overwrite the new size.
+        cacheSizeTask?.cancel()
+        cacheSizeTask = nil
+        cacheRequestID = nil
+        let key = CacheKey(project)
+        let state = await Self.measureCache(for: key)
+        guard !Task.isCancelled else { return }
+        applyCacheSizes([key: state])
+        scheduleCacheStateRefresh()
+    }
+
+    private func applyCacheSizes(_ results: [CacheKey: ProjectCacheState]) {
+        var updated = cacheStates
+        for project in projects where project.kind.supportsCleanRestart {
+            if let state = results[CacheKey(project)] { updated[project.id] = state }
+        }
+        if updated != cacheStates { cacheStates = updated }
+    }
+
+    nonisolated private static func measureCache(for key: CacheKey) async -> ProjectCacheState {
+        let root = URL(fileURLWithPath: key.path, isDirectory: true)
+        let fileManager = FileManager.default
+        var total: Int64 = 0
+        for relativePath in key.kind.cleanCacheRelativePaths {
+            guard !Task.isCancelled else { break }
+            let cacheURL = root.appendingPathComponent(relativePath).standardizedFileURL
+            guard ProjectCacheCleaner.contains(cacheURL, in: root),
+                  fileManager.fileExists(atPath: cacheURL.path) else { continue }
+            total += itemSize(at: cacheURL, fileManager: fileManager)
+        }
+        return ProjectCacheState(bytes: total, limitBytes: key.kind.cacheSizeLimitBytes, updatedAt: Date())
+    }
+
+    private func removeCleanCaches(for project: LocalProject, includingBuildOutput: Bool) async throws -> [String] {
         let folder = project.folderURL.resolvingSymlinksInPath().standardizedFileURL.path
         cleaningFolders.insert(folder)
         defer { cleaningFolders.remove(folder) }
         return try await Task.detached(priority: .utility) {
-            try ProjectCacheCleaner.remove(relativePaths: project.kind.cleanCacheRelativePaths, in: project.folderURL)
+            let output = includingBuildOutput && project.kind == .astro ? ["dist"] : []
+            return try ProjectCacheCleaner.remove(relativePaths: project.kind.cleanCacheRelativePaths + output, in: project.folderURL)
         }.value
     }
 
@@ -1669,6 +1416,7 @@ final class LocalMonitorModel: ObservableObject {
         }
 
         for case let itemURL as URL in enumerator {
+            if Task.isCancelled { break }
             total += fileSize(at: itemURL)
         }
 
@@ -1701,69 +1449,7 @@ final class LocalMonitorModel: ObservableObject {
     }
 
     private func persistRuntimeSessions() {
-        guard !projects.isEmpty || store.loadIssue == nil else { return }
-        var snapshots = runtimeStates.reduce(into: [String: RuntimeSessionSnapshot]()) { result, item in
-            guard let startedAt = item.value.startedAt else { return }
-            result[item.key.uuidString] = RuntimeSessionSnapshot(
-                bootID: bootSession.id,
-                startedAt: startedAt,
-                processStartedAt: item.value.processStartedAt,
-                lastSeenRunningAt: item.value.lastSeenRunningAt,
-                pid: item.value.pid,
-                observedPort: item.value.observedPort
-            )
-        }
-
-        if store.loadIssue != nil {
-            let knownIDs = Set(projects.map(\.id))
-            for (id, snapshot) in Self.loadRuntimeSessions(from: defaults, boot: bootSession) where !knownIDs.contains(id) {
-                snapshots[id.uuidString] = snapshot
-            }
-        }
-        guard !snapshots.isEmpty else {
-            defaults.removeObject(forKey: Self.runtimeSessionsKey)
-            return
-        }
-
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-
-        guard let data = try? encoder.encode(snapshots) else { return }
-        defaults.set(data, forKey: Self.runtimeSessionsKey)
-    }
-
-    private static func loadRuntimeSessions(from defaults: UserDefaults, boot: SystemBootSession) -> [UUID: RuntimeSessionSnapshot] {
-        guard let data = defaults.data(forKey: runtimeSessionsKey) else {
-            return [:]
-        }
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
-        guard let snapshots = try? decoder.decode([String: RuntimeSessionSnapshot].self, from: data) else {
-            return [:]
-        }
-
-        return snapshots.reduce(into: [UUID: RuntimeSessionSnapshot]()) { result, item in
-            guard let id = UUID(uuidString: item.key) else { return }
-            if let savedID = item.value.bootID, let currentID = boot.id {
-                guard savedID == currentID else { return }
-            } else {
-                // Older releases saved the session start without a boot identifier.
-                guard let bootStart = boot.startedAt, item.value.startedAt >= bootStart else { return }
-            }
-            result[id] = item.value
-        }
-    }
-
-    private static func runtimeState(from snapshot: RuntimeSessionSnapshot) -> ProjectRuntimeState {
-        var state = ProjectRuntimeState.stopped
-        state.pid = snapshot.pid
-        state.startedAt = snapshot.startedAt
-        state.processStartedAt = snapshot.processStartedAt
-        state.lastSeenRunningAt = snapshot.lastSeenRunningAt
-        state.observedPort = snapshot.observedPort
-        return state
+        sessions.save(runtimeStates, projects: projects, preserveUnknown: store.loadIssue != nil)
     }
 
     private static func migrateLegacyCommandTemplates(in library: ProjectLibrary) -> ProjectLibrary {
@@ -1834,150 +1520,92 @@ final class LocalMonitorModel: ObservableObject {
         } ?? home
     }
 
-    private func annotate(_ ports: [DiscoveredPort], managedProjectIDsByPID: [Int32: UUID]) -> [DiscoveredPort] {
-        let folders = projectsByFolder
-        let projectsByID = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
-        let unmanaged = ports.filter { managedProjectIDsByPID[$0.pid] == nil }
-        let managedIDs = Set(managedProjectIDsByPID.values)
-        let externalOwners = Dictionary(grouping: unmanaged, by: \.pid).compactMapValues {
-            listeners -> LocalProject? in
-            guard let owner = Self.externalOwner(of: listeners, byFolder: folders),
-                  !managedIDs.contains(owner.id) else { return nil }
-            return owner
-        }
-        return ports.map { port in
-            let managedID = managedProjectIDsByPID[port.pid]
-            let project = managedID.flatMap { projectsByID[$0] } ?? externalOwners[port.pid]
-            var copy = port
-            copy.isManaged = managedID != nil
-            copy.projectId = project?.id
-            copy.projectName = project?.name
-            return copy
-        }
-    }
-
-    private func applyPortPreferences(to ports: [DiscoveredPort]) -> [DiscoveredPort] {
-        ports.map { port in
-            var copy = port
-            copy.pinnedName = pinnedPortNames[port.port]
-            copy.isIgnored = ignoredPorts.contains(port.port) && copy.pinnedName == nil
-            return copy
-        }
-    }
-
     func reconcileRunningStates(now: Date = Date()) {
+        var states = runtimeStates
+        var health = healthStates
         for project in projects {
-            guard !processManager.isTerminating(project.id) else { continue }
-            guard var state = runtimeStates[project.id] else {
-                runtimeStates[project.id] = .stopped
-                continue
+            let id = project.id
+            guard !processManager.isTerminating(id) else { continue }
+            var state = states[id] ?? .stopped
+            let candidates = portIndex.byProject[id] ?? []
+            let publishedObservation = state.lastSeenRunningAt
+            if state.observedPort != nil, let latest = lastObservations[id] {
+                state.lastSeenRunningAt = latest
             }
-
-            if state.status != .crashed {
-                if let owner = matchingProjectPortOwner(for: project) {
-                    markRunning(project, owner: owner, persist: false)
-                } else if let observed = matchingProjectProcessOwner(for: project) {
-                    markPortMismatch(project, owner: observed, persist: false)
-                } else if let pid = processManager.rootPID(for: project.id) {
-                    state.ownership = .managed
+            if let owner = candidates.first(where: { $0.port == project.port }) ?? candidates.first {
+                if state.status == .crashed, owner.port != project.port, !owner.isManaged {
+                    guard candidates.count == 1, let path = owner.workingDirectory,
+                          URL(fileURLWithPath: path).resolvingSymlinksInPath().path ==
+                            project.folderURL.resolvingSymlinksInPath().path else { continue }
+                }
+                if state.observe(owner, for: project, checkHTTP: healthChecksEnabled, now: now) {
+                    invalidateReadinessCheck(for: id)
+                    health[id] = .unknown
+                }
+                // Keep the exact timestamp for a disappearing listener, but checkpoint
+                // steady sessions at most once per minute instead of redrawing every card.
+                lastObservations[id] = now
+                if let publishedObservation, now.timeIntervalSince(publishedObservation) < 60 {
+                    var unchanged = state
+                    unchanged.lastSeenRunningAt = publishedObservation
+                    if unchanged == states[id] { state = unchanged }
+                }
+            } else if state.status != .crashed {
+                lastObservations.removeValue(forKey: id)
+                if let pid = processManager.rootPID(for: id) {
                     let startedAt = state.startedAt ?? ProcessTree.startDate(of: pid) ?? now
+                    state.ownership = .managed
+                    state.pid = pid
                     state.startedAt = startedAt
                     state.observedPort = nil
                     // A launch command can run preparatory scripts before starting its server.
                     let waitInterval = state.lastSeenRunningAt == nil ? initialPortWaitInterval : 10
-                    if now.timeIntervalSince(startedAt) >= waitInterval {
+                    if now.timeIntervalSince(state.lastSeenRunningAt ?? startedAt) >= waitInterval {
                         state.status = .noPort
                         state.lastMessage = "Process is alive, but no listening port opened for \(project.port)."
                     } else {
                         state.status = .starting
                         state.lastMessage = "Waiting for \(project.localAuthority) to open."
                     }
-                    runtimeStates[project.id] = state
-                } else if projectLaunchRequests[project.id] != nil || dependencyLaunchTasks[project.id] != nil {
+                } else if state.status == .starting, projectLaunchRequests[id] != nil || dependencyLaunchTasks[id] != nil {
                     state.status = .starting
-                    runtimeStates[project.id] = state
                 } else if state.status != .stopped || state.startedAt != nil || state.lastSeenRunningAt != nil {
                     state.status = .stopped
                     state.ownership = .none
                     state.pid = nil
                     state.observedPort = nil
-                    // A listener can reopen during a reload. Only its timing has a grace period.
                     if !state.isWithinSessionContinuityGrace(now: now, continuityGrace: sessionContinuityGraceInterval) {
                         state.clearSessionTiming()
                     }
                     state.lastMessage = "Stopped."
-                    if state != runtimeStates[project.id] {
-                        invalidateReadinessCheck(for: project.id)
-                        state.readiness = ProjectReadinessState()
-                        runtimeStates[project.id] = state
-                        healthStates[project.id] = .unknown
-                    }
+                }
+                if state.observedPort == nil, state != states[id] {
+                    invalidateReadinessCheck(for: id)
+                    state.readiness = ProjectReadinessState()
+                    health[id] = .unknown
                 }
             }
+            states[id] = state
+        }
+        if states != runtimeStates { runtimeStates = states }
+        if health != healthStates { healthStates = health }
+        for project in projects {
+            updateRestartProgress(for: project)
+            openBrowserIfReady(for: project)
         }
     }
 
-    func markRunning(_ project: LocalProject, owner: DiscoveredPort, persist: Bool = true) {
+    func markRunning(_ project: LocalProject, owner: DiscoveredPort) {
         var state = runtimeStates[project.id] ?? .stopped
-        let previousStatus = state.status
-        let listenerChanged = state.pid != owner.pid || state.observedPort != owner.port
-            || (state.processStartedAt != nil && owner.startedAt != nil && state.processStartedAt != owner.startedAt)
-        if listenerChanged {
+        lastObservations.removeValue(forKey: project.id)
+        if state.observe(owner, for: project, checkHTTP: healthChecksEnabled, now: Date()) {
             invalidateReadinessCheck(for: project.id)
-            state.readiness = ProjectReadinessState()
             healthStates[project.id] = .unknown
-        }
-        let beginsChecking = state.readiness.startedAt == nil
-        syncStartedAt(&state, owner: owner)
-        if healthChecksEnabled {
-            state.readiness.begin(at: Date())
-            if listenerChanged || beginsChecking {
-                state.status = .warmingUp
-                state.lastMessage = "Waiting for the first HTTP response."
-            } else if previousStatus == .warmingUp || previousStatus == .responseDelayed || previousStatus == .noResponse {
-                state.status = previousStatus
-            } else {
-                state.status = .running
-            }
-        } else {
-            state.status = .running
-        }
-        state.ownership = owner.isManaged ? .managed : .external
-        state.pid = owner.pid
-        state.observedPort = owner.port
-        if state.status == .running {
-            state.lastMessage = "Listening on \(project.localAuthority)"
         }
         runtimeStates[project.id] = state
         openBrowserIfReady(for: project)
-        if persist {
-            persistRuntimeSessions()
-            updateMenuBarTitle()
-        }
-    }
-
-    private func markPortMismatch(_ project: LocalProject, owner: DiscoveredPort, persist: Bool = true) {
-        var state = runtimeStates[project.id] ?? .stopped
-        invalidateReadinessCheck(for: project.id)
-        state.readiness = ProjectReadinessState()
-        syncStartedAt(&state, owner: owner)
-        state.status = .portMismatch
-        state.ownership = owner.isManaged ? .managed : .external
-        state.pid = owner.pid
-        state.observedPort = owner.port
-        state.lastMessage = "Expected \(project.port), running on \(owner.port)."
-        runtimeStates[project.id] = state
-        if persist {
-            persistRuntimeSessions()
-            updateMenuBarTitle()
-        }
-    }
-
-    private func syncStartedAt(_ state: inout ProjectRuntimeState, owner: DiscoveredPort) {
-        state.syncSession(
-            with: owner,
-            continuityGrace: sessionContinuityGraceInterval
-        )
+        persistRuntimeSessions()
+        updateMenuBarTitle()
     }
 
     func setState(
@@ -1990,6 +1618,7 @@ final class LocalMonitorModel: ObservableObject {
     ) {
         var state = runtimeStates[projectId] ?? .stopped
         state.status = status
+        if status == .crashed || status == .portBusy { state.lastFailure = message }
         if status == .starting || status == .stopped || status == .crashed || status == .portBusy {
             invalidateReadinessCheck(for: projectId)
             state.readiness = ProjectReadinessState()
@@ -2010,6 +1639,7 @@ final class LocalMonitorModel: ObservableObject {
         }
         if status == .stopped || status == .portBusy || status == .crashed {
             state.ownership = .none
+            state.pid = nil
             state.clearSessionTiming()
         }
         state.lastMessage = message
@@ -2039,9 +1669,14 @@ final class LocalMonitorModel: ObservableObject {
             state.pid = nil
             state.observedPort = nil
             state.clearSessionTiming()
-            let diagnosis = ProjectFailureDiagnosis.classify(logs: processManager.logLines(for: projectId), exitCode: code)
+            let diagnosis = code.map {
+                ProjectFailureDiagnosis.classify(logs: processManager.logLines(for: projectId), exitCode: $0)
+            } ?? ProjectFailureDiagnosis(kind: .unknown, title: "The restored process ended",
+                                          recovery: "The exit code is unavailable. Check the project logs before retrying.")
             state.lastMessage = code == 0 ? "Stopped." : "\(diagnosis.title). \(diagnosis.recovery)"
+            if code != 0 { state.lastFailure = state.lastMessage }
             runtimeStates[projectId] = state
+            if let project = projects.first(where: { $0.id == projectId }) { updateRestartProgress(for: project) }
             healthStates[projectId] = .unknown
             persistRuntimeSessions()
             updateMenuBarTitle()
@@ -2082,28 +1717,25 @@ final class LocalMonitorModel: ObservableObject {
         runtimeStates[id]?.logs = lines
     }
 
-    private func refreshProjectIdentities(force: Bool = false) async {
+    private func scheduleProjectIdentities() {
+        guard identityTask == nil else { return }
         let now = Date()
-        let hasMissingIdentity = projects.contains { projectIdentities[$0.id] == nil }
-
-        if
-            !force,
-            !hasMissingIdentity,
-            let lastProjectIdentityRefresh,
-            now.timeIntervalSince(lastProjectIdentityRefresh) < projectIdentityRefreshInterval
-        {
-            return
-        }
-
-        for project in projects {
-            let identity = await projectInspector.inspect(project)
-            guard !Task.isCancelled else { return }
-            if projects.contains(where: { $0.id == project.id && $0.path == project.path && $0.kind == project.kind }) {
-                projectIdentities[project.id] = identity
+        let full = lastProjectIdentityRefresh.map { now.timeIntervalSince($0) >= projectIdentityRefreshInterval } ?? true
+        let requested = projects.filter { full || projectIdentities[$0.id] == nil }
+        guard !requested.isEmpty else { return }
+        identityTask = Task { [weak self, projectInspector] in
+            let result = await projectInspector.inspect(requested)
+            guard let self, !Task.isCancelled else { return }
+            self.identityTask = nil
+            let current = Dictionary(uniqueKeysWithValues: self.projects.map { ($0.id, $0.path) })
+            var next = self.projectIdentities
+            for item in requested where current[item.id] == item.path {
+                next[item.id] = result[item.id]
             }
+            if next != self.projectIdentities { self.projectIdentities = next }
+            if full { self.lastProjectIdentityRefresh = now }
+            if self.projects.contains(where: { next[$0.id] == nil }) { self.scheduleProjectIdentities() }
         }
-
-        lastProjectIdentityRefresh = now
     }
 
     private func refreshReadinessStates(force: Bool = false) async {
@@ -2128,12 +1760,16 @@ final class LocalMonitorModel: ObservableObject {
     }
 
     private func invalidateReadinessCheck(for projectID: UUID) {
+        probes.removeValue(forKey: projectID)?.task.cancel()
         readinessCheckIDs.removeValue(forKey: projectID)
         lastReadinessCheckDates.removeValue(forKey: projectID)
         lastHealthStates.removeValue(forKey: projectID)
     }
 
     private func resetHealthStates() {
+        // A dependency may still be awaiting the same request. Let it finish,
+        // but never reuse that result when checks are enabled again.
+        for id in readinessCheckIDs.keys { probes.removeValue(forKey: id) }
         readinessCheckIDs.removeAll()
         lastReadinessCheckDates.removeAll()
         lastHealthStates.removeAll()
@@ -2146,9 +1782,56 @@ final class LocalMonitorModel: ObservableObject {
                 state.lastMessage = "Listening on \(project.hostname):\(state.observedPort ?? project.port)"
             }
             runtimeStates[project.id] = state
+            updateRestartProgress(for: project)
             openBrowserIfReady(for: project)
         }
         updateMenuBarTitle()
+    }
+
+    private func sharedProbe(_ project: LocalProject, pid: Int32?, birth: Date?) async -> HealthState {
+        if let probe = probes[project.id], probe.endpoint == project.healthURL, probe.pid == pid, probe.birth == birth {
+            return await probe.task.value
+        }
+        let id = UUID()
+        let task = Task { [healthChecker] in await healthChecker.check(project) }
+        probes[project.id] = (id, project.healthURL, pid, birth, task)
+        defer { if probes[project.id]?.id == id { probes.removeValue(forKey: project.id) } }
+        return await task.value
+    }
+
+    private func dependencyOwner(_ project: LocalProject) async throws -> DiscoveredPort? {
+        let scan: Task<[DiscoveredPort], Error>
+        if let pending = listenerScans[project.port] {
+            scan = pending
+        } else {
+            scan = Task { [portScanner] in try await portScanner.listeners(on: project.port) }
+            listenerScans[project.port] = scan
+        }
+        defer { if listenerScans[project.port] == scan { listenerScans.removeValue(forKey: project.port) } }
+        let ports = try await scan.value
+        try Task.checkCancellation()
+        guard ports.count == 1, let port = ports.first, port.port == project.port,
+              let birth = port.startedAt, ProcessTree.startDate(of: port.pid) == birth else { return nil }
+        if let managed = processManager.projectId(containing: port.pid) {
+            return managed == project.id ? port : nil
+        }
+        guard !processManager.isRunning(projectId: project.id),
+              let owner = matchingProjectPortOwner(for: project), !owner.isManaged,
+              owner.pid == port.pid, owner.startedAt == birth,
+              let cwd = port.workingDirectory,
+              URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path == project.folderURL.resolvingSymlinksInPath().path else { return nil }
+        return port
+    }
+
+    func dependencyIsReady(_ project: LocalProject) async throws -> Bool {
+        if [.crashed, .stopped, .portBusy, .portMismatch, .noPort].contains(runtimeState(for: project).status) {
+            throw ProjectReliabilityError.message("\(project.displayName) did not open its port. Check its logs and port settings.")
+        }
+        guard let owner = try await dependencyOwner(project) else { return false }
+        let health = await sharedProbe(project, pid: owner.pid, birth: owner.startedAt)
+        try Task.checkCancellation()
+        guard case .healthy = health, let current = try await dependencyOwner(project) else { return false }
+        return current.pid == owner.pid && current.startedAt == owner.startedAt
     }
 
     func checkReadiness(for project: LocalProject, force: Bool = false) async {
@@ -2164,14 +1847,16 @@ final class LocalMonitorModel: ObservableObject {
         let checkID = UUID()
         readinessCheckIDs[project.id] = checkID
         lastReadinessCheckDates[project.id] = Date()
-        runtimeStates[project.id]?.readiness.begin(at: Date())
-        healthStates[project.id] = .checking
+        if runtimeStates[project.id]?.readiness.startedAt == nil {
+            runtimeStates[project.id]?.readiness.begin(at: Date())
+        }
+        if healthStates[project.id] == .unknown { healthStates[project.id] = .checking }
         defer {
             if readinessCheckIDs[project.id] == checkID {
                 readinessCheckIDs.removeValue(forKey: project.id)
             }
         }
-        let next = await healthChecker.check(project)
+        let next = await sharedProbe(project, pid: runtimeStates[project.id]?.pid, birth: runtimeStates[project.id]?.processStartedAt)
         // Settings, a restart, or an endpoint edit can invalidate an in-flight result.
         guard !Task.isCancelled, healthChecksEnabled,
               readinessCheckIDs[project.id] == checkID,
@@ -2180,12 +1865,14 @@ final class LocalMonitorModel: ObservableObject {
 
         let status = runtimeState(for: project).status
         if status == .warmingUp || status == .responseDelayed {
-            healthStates[project.id] = .checking
+            if healthStates[project.id] != .checking { healthStates[project.id] = .checking }
+            updateRestartProgress(for: project)
             return
         }
         let previous = lastHealthStates[project.id]
-        healthStates[project.id] = next
+        if healthStates[project.id] != next { healthStates[project.id] = next }
         lastHealthStates[project.id] = next
+        updateRestartProgress(for: project)
         notifyHealthChange(project: project, previous: previous, next: next)
     }
 
@@ -2207,7 +1894,7 @@ final class LocalMonitorModel: ObservableObject {
         default:
             break
         }
-        runtimeStates[project.id] = state
+        if runtimeStates[project.id] != state { runtimeStates[project.id] = state }
         openBrowserIfReady(for: project)
         updateMenuBarTitle()
     }
@@ -2320,69 +2007,4 @@ final class LocalMonitorModel: ObservableObject {
 
     private static let pinnedPortsKey = "pinnedPortNames"
     private static let ignoredPortsKey = "ignoredPorts"
-    private static let runtimeSessionsKey = "runtimeSessionsV1"
-}
-
-private extension LocalMonitorModel {
-    static func groupKey(for port: DiscoveredPort) -> String {
-        if let projectId = port.projectId {
-            return "project-\(projectId.uuidString)"
-        }
-
-        if let pinnedName = port.pinnedName?.normalizedPortGroupToken {
-            return "pin-\(pinnedName)"
-        }
-
-        if let inferredProjectName = port.inferredProjectName?.normalizedPortGroupToken {
-            return "name-\(inferredProjectName)"
-        }
-
-        if let workingDirectory = port.workingDirectory?.normalizedPortGroupToken {
-            return "cwd-\(workingDirectory)"
-        }
-
-        return "pid-\(port.pid)-\(port.command.normalizedPortGroupToken ?? port.command)"
-    }
-
-    static func primaryPort(in ports: [DiscoveredPort]) -> DiscoveredPort? {
-        ports.min { lhs, rhs in
-            let lhsScore = primaryScore(for: lhs)
-            let rhsScore = primaryScore(for: rhs)
-
-            if lhsScore == rhsScore {
-                if lhs.port == rhs.port {
-                    return lhs.pid < rhs.pid
-                }
-                return lhs.port < rhs.port
-            }
-
-            return lhsScore < rhsScore
-        }
-    }
-
-    static func primaryScore(for port: DiscoveredPort) -> Int {
-        var score = port.port
-
-        if port.pinnedName != nil { score -= 10_000 }
-        if port.isManaged { score -= 8_000 }
-        if port.port == 3000 { score -= 5_000 }
-        if (3000...3999).contains(port.port) { score -= 3_000 }
-        if (5000...5999).contains(port.port) { score -= 2_000 }
-        if port.safety == .normal { score -= 500 }
-        if port.command.localizedCaseInsensitiveContains("node") { score -= 200 }
-        if (port.commandLine ?? "").localizedCaseInsensitiveContains("next") { score -= 200 }
-
-        return score
-    }
-}
-
-private extension String {
-    var normalizedPortGroupToken: String? {
-        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed
-            .replacingOccurrences(of: #"[^a-z0-9/_-]+"#, with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    }
 }

@@ -5,13 +5,13 @@ struct ProjectReliabilitySettingsView: View {
     let project: LocalProject
     let projects: [LocalProject]
     let onSave: (ProjectReliabilitySettings) -> Void
-    let onPackageManager: (PackageManager) -> Void
+    let onPackageManager: @MainActor @Sendable (PackageManager) -> Void
     @State private var settings: ProjectReliabilitySettings
     @State private var environmentKeys: String
     @State private var composeServices: String
 
     init(project: LocalProject, projects: [LocalProject], onSave: @escaping (ProjectReliabilitySettings) -> Void,
-         onPackageManager: @escaping (PackageManager) -> Void) {
+         onPackageManager: @escaping @MainActor @Sendable (PackageManager) -> Void) {
         self.project = project; self.projects = projects; self.onSave = onSave; self.onPackageManager = onPackageManager
         _settings = State(initialValue: project.reliability)
         _environmentKeys = State(initialValue: project.reliability.requiredEnvironmentKeys.joined(separator: ", "))
@@ -80,6 +80,9 @@ struct ProjectReliabilitySettingsView: View {
     }
 
     private var validationMessage: String? {
+        if Set(split(environmentKeys)).count > ProjectReliabilitySettings.maximumKeys {
+            return "Enter up to \(ProjectReliabilitySettings.maximumKeys) distinct environment keys."
+        }
         if split(environmentKeys).contains(where: { !ProjectReliabilitySettings.validEnvironmentKey($0) }) {
             return "Use environment key names only, without values or punctuation."
         }
@@ -153,6 +156,9 @@ struct ProjectReliabilityDetailView: View {
                         }.frame(height: 70).accessibilityLabel("Project and child process CPU history")
                     }
                 }.font(.caption)
+            }
+            if let failure = model.runtimeState(for: project).lastFailure {
+                Text("Last failure: \(failure)").font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
             let history = model.failureHistory[project.id] ?? []
             if !history.isEmpty {

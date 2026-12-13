@@ -55,6 +55,7 @@ final class RestartProjectTests: XCTestCase {
         XCTAssertTrue(model.externalPorts.isEmpty)
 
         await model.restartProject(project)
+        XCTAssertEqual(model.cleanRestartStates[project.id]?.phase, .done)
 
         let restarted = await waitUntil(timeout: 4) {
             await model.refresh()
@@ -66,6 +67,7 @@ final class RestartProjectTests: XCTestCase {
         XCTAssertTrue(restarted, "Restart should replace the stopped process with a new running process.")
     }
 
+    @MainActor
     private func availablePort() async throws -> Int {
         let occupiedPorts = Set(try await PortScanner().scan().map(\.port))
         return try XCTUnwrap((42_000...52_000).first { !occupiedPorts.contains($0) })

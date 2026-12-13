@@ -137,8 +137,22 @@ struct ProjectDependencyInstallationTests {
         }
         let projectStore = ProjectStore(storageDirectoryURL: fixture.root.appendingPathComponent("projects"))
         projectStore.save(.init(projects: [project]))
-        let model = LocalMonitorModel(store: projectStore, preflightChecker: checker, userDefaults: defaults)
+        defaults.set(false, forKey: AppPreference.scanExternalPortsKey)
+        let scanner = WorkspaceScan(root: fixture.root)
+        let model = LocalMonitorModel(store: projectStore, portScanner: scanner, preflightChecker: checker, userDefaults: defaults)
         model.dependencyInstallation = store
+        await model.installDependencies(for: project)
+        if case .failed(let reason) = model.installationStates[project.id] {
+            #expect(reason.contains("Stop projects sharing"))
+        } else { Issue.record("Expected hidden listener to block install") }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("install-ran").path))
+        await scanner.fail()
+        await model.installDependencies(for: project)
+        if case .failed(let reason) = model.installationStates[project.id] {
+            #expect(reason.contains("port scan"))
+        } else { Issue.record("Expected failed scan to block install") }
+        #expect(!FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("install-ran").path))
+        await scanner.stop()
         await model.installDependencies(for: project)
         #expect(model.installationStates.values.contains(.succeeded))
         #expect(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("install-ran").path))
@@ -167,5 +181,20 @@ struct ProjectDependencyInstallationTests {
         #expect(model.isInstallingDependencies(for: two))
         #expect(model.isInstallingDependencies(for: workspace))
         #expect(model.isInstallingDependencies(for: outside) == false)
+    }
+}
+
+private actor WorkspaceScan: PortScanning {
+    let root: URL
+    var running = true
+    var failed = false
+    init(root: URL) { self.root = root }
+    func fail() { failed = true }
+    func stop() { running = false; failed = false }
+    func scan(pids: Set<Int32>?, requireComplete: Bool) async throws -> [DiscoveredPort] {
+        if failed { throw PortScannerError.lsofFailed("Scan failed") }
+        guard running, pids == nil, requireComplete else { return [] }
+        return [DiscoveredPort(port: 5555, pid: 88, command: "node", user: "fixture", endpoint: "*:5555",
+                               workingDirectory: root.appendingPathComponent("apps/api").path, isIgnored: false, isManaged: false)]
     }
 }

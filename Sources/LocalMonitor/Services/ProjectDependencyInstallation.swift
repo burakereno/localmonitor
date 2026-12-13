@@ -3,7 +3,8 @@ import Foundation
 
 struct ProjectDependencyInstallation {
     var storageRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Local Monitor/DependencyInstalls", isDirectory: true)
+        .appendingPathComponent(AppStoragePaths.directory, isDirectory: true)
+        .appendingPathComponent("DependencyInstalls", isDirectory: true)
 
     struct Record: Codable {
         let fingerprint: String

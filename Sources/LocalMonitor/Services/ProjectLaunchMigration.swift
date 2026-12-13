@@ -4,8 +4,6 @@ enum ProjectLaunchMigration {
     /// Only migrate a default command. User-authored commands and saved ports stay intact.
     static func migrate(_ project: LocalProject) -> LocalProject {
         guard project.workspaceRootPath == nil else { return project }
-        let profiles = ProjectDetector.launchProfiles(in: project.folderURL, preferredPort: project.port)
-        guard !profiles.contains(where: { $0.relativePath == "." }) else { return project }
         let manager = project.packageManager
         let defaults: Set<String> = [
             "\(manager.devCommand)\(manager.scriptArguments("-p {port}"))",
@@ -14,6 +12,9 @@ enum ProjectLaunchMigration {
             "PORT={port} \(manager.startCommand)"
         ]
         guard defaults.contains(project.commandTemplate),
+              ProjectWorkspace.selectedWorkspace(in: project.folderURL) != nil else { return project }
+        let profiles = ProjectDetector.launchProfiles(in: project.folderURL, preferredPort: project.port)
+        guard !profiles.contains(where: { $0.relativePath == "." }),
               let profile = ProjectWorkspace.preferredProfile(in: project.folderURL, profiles: profiles, requireSelector: true) else { return project }
         var migrated = project
         migrated.workspaceRootPath = project.path

@@ -55,7 +55,9 @@ final class ProjectProcessOwnershipTests: XCTestCase {
             port: port,
             command: "/usr/bin/python3 -m http.server {port} --bind 127.0.0.1"
         )
-        fixture.store.save(ProjectLibrary(projects: [project], groups: []))
+        var otherProject = fixture.project(port: port, command: project.commandTemplate)
+        otherProject.path = fixture.rootDirectory.appendingPathComponent("other").path
+        fixture.store.save(ProjectLibrary(projects: [project, otherProject], groups: []))
 
         let externalProcess = Process()
         externalProcess.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
@@ -82,6 +84,8 @@ final class ProjectProcessOwnershipTests: XCTestCase {
             processManager: manager,
             userDefaults: fixture.defaults
         )
+        model.setState(for: project.id, status: .crashed, message: "Previous launch failed")
+        model.setState(for: otherProject.id, status: .crashed, message: "Other launch failed")
 
         let discovered = await waitUntil(timeout: 5) {
             await model.refresh()
@@ -89,6 +93,9 @@ final class ProjectProcessOwnershipTests: XCTestCase {
             return state.status == .running && state.ownership == .external
         }
         XCTAssertTrue(discovered)
+        XCTAssertTrue(model.isProjectOnlineForGrouping(project))
+        XCTAssertEqual(model.runtimeState(for: otherProject).status, .portBusy)
+        XCTAssertEqual(model.runtimeStates[otherProject.id]?.lastMessage, "Other launch failed")
         XCTAssertTrue(model.externalPorts.contains { port in
             port.projectId == project.id && !port.isManaged
         })
@@ -97,6 +104,10 @@ final class ProjectProcessOwnershipTests: XCTestCase {
         XCTAssertTrue(ProcessTree.isAlive(externalPID), "Stop on Quit must not kill an external project.")
         XCTAssertEqual(model.runtimeState(for: project).ownership, .external)
 
+        model.stopProject(project)
+        XCTAssertTrue(ProcessTree.isAlive(externalPID))
+        XCTAssertFalse(manager.isTerminating(project.id))
+        model.confirmExternalStop = { owner in owner.pid == externalPID && owner.port == port }
         model.stopProject(project)
         let externalProcessStopped = await waitUntil { !ProcessTree.isAlive(externalPID) }
         XCTAssertTrue(externalProcessStopped)

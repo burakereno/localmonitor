@@ -17,15 +17,24 @@ extension LocalMonitorModel {
         if installationTasks.isEmpty { return false }
         let root = dependencyInstallation.folder(for: project)
         return installationTasks.keys.contains { id in
-            projects.first(where: { $0.id == id }).map { dependencyInstallation.folder(for: $0) == root } ?? false
+            if let locked = installationRoots[id] { return locked == root }
+            return projects.first(where: { $0.id == id }).map { dependencyInstallation.folder(for: $0) == root } ?? false
         }
     }
 
-    func checkRequirements(for project: LocalProject) async {
-        guard checkingProjects.insert(project.id).inserted else { return }
-        defer { checkingProjects.remove(project.id) }
+    func checkRequirements(for input: LocalProject) async {
+        guard let project = projects.first(where: { $0.id == input.id }),
+              checkingProjects.insert(project.id).inserted else { return }
+        let token = UUID()
+        requirementChecks[project.id] = token
+        defer {
+            if requirementChecks[project.id] == token {
+                requirementChecks.removeValue(forKey: project.id)
+                checkingProjects.remove(project.id)
+            }
+        }
         let result = await preflightChecker.check(project)
-        guard projects.contains(where: { $0.id == project.id }), !Task.isCancelled else { return }
+        guard requirementChecks[project.id] == token, !Task.isCancelled else { return }
         preflightResults[project.id] = result
         if !isInstallingNode(for: project) {
             switch nodeInstallationStates[project.id] {
@@ -38,33 +47,69 @@ extension LocalMonitorModel {
         }
     }
 
-    func installDependencies(for project: LocalProject) async {
+    private func verifyInstallationWorkspace(_ root: URL) async throws {
+        let siblings = projects.filter { dependencyInstallation.folder(for: $0) == root }
+        for item in siblings where processManager.isTerminating(item.id) {
+            guard await processManager.waitForTermination(of: item.id) else {
+                throw ProjectReliabilityError.message("Wait for the previous process to stop before installing dependencies.")
+            }
+        }
+        try Task.checkCancellation()
+        guard let snapshot = await requestRefresh(includingExternalPorts: true) else {
+            throw ProjectReliabilityError.message("Could not check for running projects. Retry after the port scan succeeds.")
+        }
+        try Task.checkCancellation()
+        let current = projects.filter { dependencyInstallation.folder(for: $0) == root }
+        let ids = Set(current.map(\.id))
+        let busy = current.contains { item in
+            processManager.isRunning(projectId: item.id) || processManager.isTerminating(item.id)
+                || maintenanceRequests[item.id] != nil || projectLaunchRequests[item.id] != nil
+                || dependencyLaunchMembers.values.contains { $0.contains(item.id) } || isInstallingNode(for: item)
+                || ![.stopped, .crashed, .portBusy].contains(runtimeState(for: item).status)
+        }
+        let listening = snapshot.contains { listener in
+            if let id = listener.projectId, ids.contains(id) { return true }
+            guard let path = listener.workingDirectory else {
+                return current.contains { $0.port == listener.port }
+            }
+            let directory = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+            return directory == root.path || directory.hasPrefix(root.path + "/")
+        }
+        if busy || listening {
+            throw ProjectReliabilityError.message("Stop projects sharing this workspace before reinstalling dependencies.")
+        }
+    }
+
+    func installDependencies(for input: LocalProject) async {
+        guard let project = projects.first(where: { $0.id == input.id }),
+              !isInstallingDependencies(for: project), !isInstallingNode(for: project) else { return }
         let store = dependencyInstallation
         let root = store.folder(for: project)
-        guard !isInstallingDependencies(for: project), !isInstallingNode(for: project) else { return }
-        let activeSibling = projects.contains { other in
-            guard store.folder(for: other) == root else { return false }
-            return ![.stopped, .crashed, .portBusy].contains(runtimeState(for: other).status)
-                || processManager.isRunning(projectId: other.id)
-                || maintenanceRequests[other.id] != nil
-        }
-        if activeSibling {
+        if projects.contains(where: { other in
+            store.folder(for: other) == root && !processManager.isTerminating(other.id)
+                && (projectLaunchRequests[other.id] != nil || maintenanceRequests[other.id] != nil
+                    || processManager.isRunning(projectId: other.id)
+                    || ![.stopped, .crashed, .portBusy].contains(runtimeState(for: other).status))
+        }) {
             installationStates[project.id] = .failed("Stop projects sharing this workspace before reinstalling dependencies.")
             return
         }
-        let state = runtimeState(for: project)
-        guard [.stopped, .crashed, .portBusy].contains(state.status), !processManager.isRunning(projectId: project.id) else {
-            installationStates[project.id] = .failed("Stop this project before reinstalling dependencies.")
-            return
-        }
+        installationRoots[project.id] = root
         installationStates[project.id] = .running
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.installationTasks.removeValue(forKey: project.id) }
+            defer {
+                self.installationTasks.removeValue(forKey: project.id)
+                self.installationRoots.removeValue(forKey: project.id)
+            }
             do {
                 let environment = try await ProjectLaunchEnvironment.prepare(project,
                     nodeResolver: self.preflightChecker.nodeRuntimeResolver,
                     packageResolver: self.preflightChecker.packageRuntimeResolver, allowDownload: true)
+                try await self.verifyInstallationWorkspace(root)
+                guard store.folder(for: project) == root else {
+                    throw ProjectReliabilityError.message("Workspace changed. Check the project folder and try again.")
+                }
                 let fingerprint = try store.fingerprint(project)
                 let command = store.installCommand(for: project, environment: environment)
                 var variables = ProcessInfo.processInfo.environment
@@ -131,17 +176,7 @@ extension LocalMonitorModel {
                     try Task.checkCancellation()
                     if item.id != project.id {
                         try await ProjectDependencyGraph.waitUntilReady {
-                            let status = self.runtimeState(for: item).status
-                            if [.crashed, .stopped, .portBusy, .portMismatch].contains(status) {
-                                throw ProjectReliabilityError.message("\(item.displayName) failed to start. Open its logs before retrying.")
-                            }
-                            let health = await self.healthChecker.check(item)
-                            try Task.checkCancellation()
-                            guard ![.crashed, .stopped, .portBusy, .portMismatch].contains(self.runtimeState(for: item).status) else {
-                                throw ProjectReliabilityError.message("\(item.displayName) stopped or changed ports while checking readiness.")
-                            }
-                            if case .healthy = health { return true }
-                            return false
+                            try await self.dependencyIsReady(item)
                         }
                     }
                 }
@@ -164,24 +199,35 @@ extension LocalMonitorModel {
             if let pid = processManager.rootPID(for: project.id) { roots[project.id, default: []].insert(pid) }
         }
         for port in discoveredPorts {
-            if let id = port.projectId { roots[id, default: []].insert(port.pid) }
+            if let id = port.projectId, !port.isManaged || roots[id] == nil { roots[id, default: []].insert(port.pid) }
         }
         let valid = Set(projects.map(\.id))
-        resourceStates = resourceStates.filter { valid.contains($0.key) }
-        for id in resourceStates.keys where roots[id] == nil { resourceStates[id]?.warning = nil }
-        guard !roots.isEmpty else { return }
-        let sampler = ProjectResourceSampler()
-        guard let samples = try? await sampler.snapshot(for: roots), !Task.isCancelled else { return }
-        let alerts = ProjectResourceAlertPreferences.load(from: defaults)
-        for project in projects {
-            guard let sample = samples[project.id], sample.processCount > 0 else { continue }
-            var state = resourceStates[project.id] ?? ProjectResourceState()
-            let warning = state.record(sample, settings: project.reliability, alerts: alerts)
-            resourceStates[project.id] = state
-            if let warning {
-                notificationService.notify(title: "\(project.displayName) resource usage", body: warning)
+        var next = resourceStates.filter { valid.contains($0.key) }
+        for id in next.keys where roots[id] == nil { next[id]?.beginSession([:]) }
+        var sessions: [UUID: [Int32: Date]] = [:]
+        for (id, pids) in roots {
+            let session = Dictionary(uniqueKeysWithValues: pids.map { ($0, ProcessTree.startDate(of: $0) ?? .distantPast) })
+            sessions[id] = session
+            next[id, default: ProjectResourceState()].beginSession(session)
+        }
+        let now = Date()
+        roots = roots.filter { id, _ in
+            next[id]?.shouldSample(at: now) ?? true
+        }
+        if !roots.isEmpty, let samples = try? await ProjectResourceSampler().snapshot(for: roots), !Task.isCancelled {
+            let alerts = ProjectResourceAlertPreferences.load(from: defaults)
+            for project in projects {
+                guard let sample = samples[project.id], sample.processCount > 0,
+                      let session = sessions[project.id],
+                      session.allSatisfy({ (ProcessTree.startDate(of: $0.key) ?? .distantPast) == $0.value }) else { continue }
+                if let warning = next[project.id]?.record(sample, settings: project.reliability, alerts: alerts) {
+                    notificationService.notify(title: "\(project.displayName) resource usage", body: warning)
+                }
             }
         }
+        let remaining = Set(projects.map(\.id))
+        next = next.filter { remaining.contains($0.key) }
+        if resourceStates != next { resourceStates = next }
     }
 
     func loadFailureHistory() {
@@ -192,7 +238,7 @@ extension LocalMonitorModel {
         }
     }
 
-    func recordFailure(for project: LocalProject, code: Int32, diagnosis: ProjectFailureDiagnosis) {
+    func recordFailure(for project: LocalProject, code: Int32?, diagnosis: ProjectFailureDiagnosis) {
         var records = failureHistory[project.id] ?? []
         records.append(ProjectFailureRecord(exitCode: code, diagnosis: diagnosis))
         records = Array(records.suffix(20))
@@ -233,6 +279,8 @@ extension LocalMonitorModel {
     }
 
     func cancelReliabilityOperations(for id: UUID) {
+        requirementChecks.removeValue(forKey: id)
+        checkingProjects.remove(id)
         projectLaunchRequests.removeValue(forKey: id)
         preflightTasks.removeValue(forKey: id)?.cancel()
         stopVerificationTasks.removeValue(forKey: id)?.cancel()
@@ -248,7 +296,10 @@ extension LocalMonitorModel {
     func cancelAllReliabilityOperations() {
         bulkStartGeneration = UUID()
         for id in Array(maintenanceRequests.keys) { cancelMaintenance(for: id) }
+        for (id, progress) in cleanRestartStates where progress.phase == .checking { cancelMaintenance(for: id) }
         groupStartRequests.removeAll()
+        requirementChecks.removeAll()
+        checkingProjects.removeAll()
         projectLaunchRequests.removeAll()
         for task in preflightTasks.values { task.cancel() }
         preflightTasks.removeAll()

@@ -9,7 +9,7 @@ SwiftUI, and AppKit.
 - Test: `swift test`
 - Run debug app bundle: `./script/build_and_run.sh`
 - Build release app bundle: `./scripts/build-app.sh`
-- Kill local app: `pkill -x LocalMonitor || true`
+- Stop this checkout’s debug app: `./script/build_and_run.sh --stop`
 
 ## Verification Loop
 

@@ -41,7 +41,7 @@ struct ProjectServiceDependencyTests {
         #expect(throws: ProjectReliabilityError.self) { try ProjectComposeServices().validate(configuration: disabled, services: ["db"]) }
     }
 
-    @Test @MainActor func startsBackendAndWaitsForReadinessBeforeFrontend() async throws {
+    @Test(arguments: [true, false]) @MainActor func startsBackendAndWaitsForReadinessBeforeFrontend(listens: Bool) async throws {
         let fixture = try ReliabilityFixture(); defer { fixture.cleanup() }
         try fixture.write("api/package.json", "{}")
         try fixture.write("web/package.json", "{}")
@@ -49,7 +49,13 @@ struct ProjectServiceDependencyTests {
         var api = fixture.project(), web = fixture.project()
         api.name = "api"; api.kind = .supabase; api.path = fixture.root.appendingPathComponent("api").path
         web.name = "web"; web.kind = .supabase; web.path = fixture.root.appendingPathComponent("web").path
-        let script = "import time,pathlib;time.sleep(1.5);pathlib.Path(\(String(reflecting: ready.path))).touch();time.sleep(30)"
+        let occupied = Set(try await PortScanner().scan().map(\.port))
+        api.port = try #require((53000...55000).first { !occupied.contains($0) })
+        web.port = api.port + 1
+        let action = listens
+            ? "http.server.HTTPServer(('127.0.0.1', \(api.port)), http.server.SimpleHTTPRequestHandler).serve_forever()"
+            : "time.sleep(1)"
+        let script = "import time,pathlib,http.server;time.sleep(1.5);pathlib.Path(\(String(reflecting: ready.path))).touch();\(action)"
         api.commandTemplate = "/usr/bin/python3 -u -c \(ProjectNodeRuntime.quote(script))"
         web.commandTemplate = "if [ -f \(ProjectNodeRuntime.quote(ready.path)) ]; then echo FRONT_READY; else exit 13; fi"
         web.reliability.dependencyProjectIDs = [api.id]
@@ -58,13 +64,14 @@ struct ProjectServiceDependencyTests {
         let suite = "ServiceOrder-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
         let manager = ProjectProcessManager(userDefaults: defaults, storageDirectoryURL: fixture.root.appendingPathComponent("logs"))
-        let model = LocalMonitorModel(store: store, healthChecker: MarkerHealth(ready: ready), healthChecksEnabled: false,
+        let model = LocalMonitorModel(store: store, healthChecker: listens ? HealthChecker() as any HealthChecking : MarkerHealth(ready: ready), healthChecksEnabled: false,
                                       processManager: manager, userDefaults: defaults)
         defer { model.stopAllProjects() }
         await model.startProject(web)
         #expect(FileManager.default.fileExists(atPath: ready.path))
-        #expect(manager.logLines(for: web.id).contains("FRONT_READY"))
-        #expect(manager.isRunning(projectId: api.id))
+        #expect(manager.logLines(for: web.id).contains("FRONT_READY") == listens)
+        #expect(manager.isRunning(projectId: api.id) == listens)
+        if !listens { #expect(model.runtimeState(for: web).status == .crashed) }
     }
 }
 

@@ -14,7 +14,7 @@ final class UpdateChecker: ObservableObject {
     private static let executableName = "LocalMonitor"
     private static let checkInterval: TimeInterval = 2 * 60 * 60
     private static let minimumManualCheckInterval: TimeInterval = 30 * 60
-    private static let minimumVisibleCheckDuration: UInt64 = 500_000_000
+    private static let minimumVisibleCheckDuration: Duration = .milliseconds(500)
 
     @Published private(set) var latestVersion: String?
     @Published private(set) var downloadURL: URL?
@@ -81,6 +81,7 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
+        let started = ContinuousClock.now
         lastCheckedAt = now
         isChecking = true
         if reportsErrors {
@@ -99,11 +100,7 @@ final class UpdateChecker: ObservableObject {
             }
         }
 
-        let elapsed = Date().timeIntervalSince(now)
-        if elapsed < 0.5 {
-            let remaining = Self.minimumVisibleCheckDuration - UInt64(elapsed * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: remaining)
-        }
+        try? await Task.sleep(until: started.advanced(by: Self.minimumVisibleCheckDuration), clock: .continuous)
 
         lastCheckCompletedAt = Date()
         isChecking = false
@@ -115,7 +112,7 @@ final class UpdateChecker: ObservableObject {
             return
         }
 
-        guard !isDownloading else { return }
+        guard !isDownloading, updateAvailable else { return }
 
         guard let downloadURL, let manifestURL, let latestVersion else {
             lastError = "Update download is unavailable."

@@ -13,7 +13,7 @@ struct ProjectLaunchLifecycleTests {
 
         if restart {
             await model.restartProject(project)
-            #expect(model.cleanRestartStates[project.id]?.phase == .done)
+            #expect(model.cleanRestartStates[project.id]?.phase == .checking)
         } else {
             await model.startProject(project)
         }
@@ -27,6 +27,27 @@ struct ProjectLaunchLifecycleTests {
         #expect(model.runtimeState(for: project).status == .starting)
 
         model.reconcileRunningStates(now: startedAt.addingTimeInterval(90))
+        #expect(model.runtimeState(for: project).status == .noPort)
+        if restart { #expect(model.cleanRestartStates[project.id]?.phase == .failed) }
+    }
+
+    @Test @MainActor func missingListenerGraceStartsAtTheLastObservation() async throws {
+        let fixture = try LaunchLifecycleFixture(delay: 0)
+        defer { fixture.cleanup() }
+        let project = fixture.project()
+        let model = fixture.model(projects: [project])
+        defer { model.stopAllProjects() }
+        await model.startProject(project)
+        let pid = try #require(model.processManager.rootPID(for: project.id))
+        let birth = Date().addingTimeInterval(-300)
+        let owner = DiscoveredPort(port: project.port, pid: pid, command: "node", user: "test",
+                                   endpoint: "*:\(project.port)", startedAt: birth, isIgnored: false,
+                                   isManaged: true, projectId: project.id)
+        model.markRunning(project, owner: owner)
+        let seen = try #require(model.runtimeState(for: project).lastSeenRunningAt)
+        model.reconcileRunningStates(now: seen.addingTimeInterval(2))
+        #expect(model.runtimeState(for: project).status == .starting)
+        model.reconcileRunningStates(now: seen.addingTimeInterval(10))
         #expect(model.runtimeState(for: project).status == .noPort)
     }
 
@@ -43,6 +64,23 @@ struct ProjectLaunchLifecycleTests {
         #expect(!fixture.started)
         #expect(model.runtimeState(for: project).status == .stopped)
         #expect(model.cleanRestartStates[project.id] == nil)
+    }
+
+    @Test @MainActor func editedRequirementsRejectAnOlderManualResult() async throws {
+        let fixture = try LaunchLifecycleFixture()
+        defer { fixture.cleanup() }
+        let item = fixture.project()
+        let model = fixture.model(projects: [item])
+        defer { model.stop() }
+        let previous = Task { await model.checkRequirements(for: item) }
+        try await fixture.waitForProbe()
+        var updated = item.reliability
+        updated.requiredEnvironmentKeys = ["LOCAL_MONITOR_MISSING_TEST_KEY"]
+        model.updateReliability(for: item, settings: updated)
+        await previous.value
+        #expect(model.preflightResults[item.id] == nil)
+        await model.checkRequirements(for: item)
+        #expect(model.preflightResults[item.id]?.isClear == false)
     }
 
     @Test @MainActor func installCannotRaceAProjectPreflightInTheSameWorkspace() async throws {

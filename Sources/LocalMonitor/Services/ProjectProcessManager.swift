@@ -18,7 +18,7 @@ enum ProjectProcessError: LocalizedError {
 
 enum ProjectProcessEvent {
     case started(projectId: UUID, pid: Int32)
-    case exited(projectId: UUID, code: Int32)
+    case exited(projectId: UUID, code: Int32?)
 }
 
 struct ManagedProjectProcessRecord: Codable, Equatable {
@@ -38,6 +38,8 @@ final class ProjectProcessManager {
     private var processes: [UUID: RunningProcess] = [:]
     private var pendingStarts: [UUID: UUID] = [:]
     private var terminating: [UUID: Task<Bool, Never>] = [:]
+    private var securedLogs = Set<UUID>()
+    private var restored = Set<UUID>()
     private var records: [UUID: ManagedProjectProcessRecord]
     private let defaults: UserDefaults
     private let fileManager: FileManager
@@ -67,28 +69,50 @@ final class ProjectProcessManager {
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        self.records = Self.loadRecords(from: userDefaults, decoder: decoder)
+        let directory = self.storageDirectoryURL.standardizedFileURL
+        self.records = Self.loadRecords(from: userDefaults, decoder: decoder).filter { id, record in
+            record.projectId == id && URL(fileURLWithPath: record.logPath).standardizedFileURL.path ==
+                directory.appendingPathComponent("\(id.uuidString).log").path
+        }
     }
 
     func reconcile(projects: [LocalProject], pruneMissing: Bool = true) {
         let projectsByID = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
         var didChange = false
+        if fileManager.fileExists(atPath: storageDirectoryURL.path), (try? secureDirectory()) != nil {
+            for project in projects where securedLogs.insert(project.id).inserted {
+                for url in logFiles(for: project.id) { secureExistingLog(at: url) }
+            }
+        }
 
         for (projectId, record) in Array(records) {
             if projectsByID[projectId] == nil, !pruneMissing { continue }
             guard
                 let project = projectsByID[projectId],
-                standardizedPath(record.projectPath) == standardizedPath(project.path),
-                validatedPID(for: record) != nil
+                standardizedPath(record.projectPath) == standardizedPath(project.path)
             else {
+                restored.remove(projectId)
                 records.removeValue(forKey: projectId)
                 didChange = true
                 continue
             }
+            guard validatedPID(for: record) != nil else {
+                discardExpiredRecord(projectId)
+                didChange = true
+                continue
+            }
+            if processes[projectId] == nil { restored.insert(projectId) }
         }
 
         if didChange {
             persistRecords()
+        }
+    }
+
+    private func discardExpiredRecord(_ id: UUID) {
+        records.removeValue(forKey: id)
+        if restored.remove(id) != nil, processes[id] == nil, terminating[id] == nil {
+            onEvent?(.exited(projectId: id, code: nil))
         }
     }
 
@@ -99,7 +123,7 @@ final class ProjectProcessManager {
 
         guard let record = records[projectId] else { return false }
         guard validatedPID(for: record) != nil else {
-            records.removeValue(forKey: projectId)
+            discardExpiredRecord(projectId)
             persistRecords()
             return false
         }
@@ -125,7 +149,7 @@ final class ProjectProcessManager {
 
         for (projectId, record) in Array(records) {
             guard let rootPID = validatedPID(for: record) else {
-                records.removeValue(forKey: projectId)
+                discardExpiredRecord(projectId)
                 removedStaleRecord = true
                 continue
             }
@@ -232,6 +256,7 @@ final class ProjectProcessManager {
     private func removeAndStop(_ projectId: UUID) -> Bool {
         let cancelledStart = pendingStarts.removeValue(forKey: projectId) != nil
         let running = processes.removeValue(forKey: projectId)
+        restored.remove(projectId)
         let record = records.removeValue(forKey: projectId)
         let pid = record?.rootPID ?? running?.process.processIdentifier
 
@@ -309,7 +334,7 @@ final class ProjectProcessManager {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, let size = try? handle.seekToEnd() else { return [] }
+        guard fstat(fd, &info) == 0, Self.isOwnedLog(info), let size = try? handle.seekToEnd() else { return [] }
 
         let offset = size > Self.logTailBytes ? size - Self.logTailBytes : 0
         try? handle.seek(toOffset: offset)
@@ -334,22 +359,46 @@ final class ProjectProcessManager {
         try? handle.write(contentsOf: Data(normalized.utf8))
     }
 
-    func clearLog(for projectId: UUID) {
+    nonisolated static func isOwnedLog(_ info: stat) -> Bool {
+        (info.st_mode & S_IFMT) == S_IFREG && info.st_nlink == 1 && info.st_uid == geteuid()
+    }
+
+    private func logFiles(for projectId: UUID) -> [URL] {
         let url = logURL(for: projectId)
+        return [url, url.deletingPathExtension().appendingPathExtension("previous.log")]
+    }
+
+    private func secureDirectory() throws {
+        let fd = open(storageDirectoryURL.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)
+        guard fd >= 0 else { throw ProjectProcessError.launchFailed("Cannot open the log folder.") }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+              info.st_mode & 0o777 == 0o700 || fchmod(fd, 0o700) == 0 else {
+            throw ProjectProcessError.launchFailed("Cannot make the log folder private.")
+        }
+    }
+
+    private func secureExistingLog(at url: URL, clear: Bool = false) {
         let fd = open(url.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return }
         defer { close(fd) }
         var info = stat()
-        if fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 {
-            _ = ftruncate(fd, 0)
-        }
+        guard fstat(fd, &info) == 0, Self.isOwnedLog(info), fchmod(fd, 0o600) == 0 else { return }
+        if clear { _ = ftruncate(fd, 0) }
+    }
+
+    func clearLog(for projectId: UUID, includingArchive: Bool = true) {
+        guard (try? secureDirectory()) != nil else { return }
+        for url in logFiles(for: projectId).prefix(includingArchive ? 2 : 1) { secureExistingLog(at: url, clear: true) }
     }
 
     func removeLog(for projectId: UUID) {
-        let url = logURL(for: projectId)
-        let previousURL = url.deletingPathExtension().appendingPathExtension("previous.log")
-        try? fileManager.removeItem(at: url)
-        try? fileManager.removeItem(at: previousURL)
+        guard (try? secureDirectory()) != nil else { return }
+        for url in logFiles(for: projectId) {
+            var info = stat()
+            if lstat(url.path, &info) == 0, Self.isOwnedLog(info) { _ = unlink(url.path) }
+        }
     }
 
     private func handleTermination(projectId: UUID, process: Process, code: Int32) {
@@ -383,21 +432,19 @@ final class ProjectProcessManager {
     }
 
     private func prepareLogFile(for projectId: UUID) throws -> URL {
-        try fileManager.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: storageDirectoryURL, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        try secureDirectory()
         let url = logURL(for: projectId)
-        let attributes = try? fileManager.attributesOfItem(atPath: url.path)
-        let size = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
-
-        if size > Self.maximumLogBytes {
-            let previousURL = url.deletingPathExtension().appendingPathExtension("previous.log")
-            guard rename(url.path, previousURL.path) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-        }
-
-        if !fileManager.fileExists(atPath: url.path) {
-            guard fileManager.createFile(atPath: url.path, contents: nil) else {
-                throw ProjectProcessError.launchFailed("Could not create log file at \(url.path).")
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard Self.isOwnedLog(info) else { throw ProjectProcessError.launchFailed("Invalid log file.") }
+            secureExistingLog(at: url)
+            if info.st_size > Self.maximumLogBytes {
+                let previousURL = url.deletingPathExtension().appendingPathExtension("previous.log")
+                guard rename(url.path, previousURL.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
             }
         }
         return url
@@ -410,7 +457,7 @@ final class ProjectProcessManager {
             throw ProjectProcessError.launchFailed("Could not open log file: \(message)")
         }
         var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else {
+        guard fstat(descriptor, &info) == 0, Self.isOwnedLog(info), fchmod(descriptor, 0o600) == 0 else {
             close(descriptor)
             throw ProjectProcessError.launchFailed("The log must be a regular file.")
         }
@@ -466,7 +513,7 @@ final class ProjectProcessManager {
             ?? fileManager.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library/Application Support", isDirectory: true)
         return base
-            .appendingPathComponent("Local Monitor", isDirectory: true)
+            .appendingPathComponent(AppStoragePaths.directory, isDirectory: true)
             .appendingPathComponent("Managed Processes", isDirectory: true)
     }
 

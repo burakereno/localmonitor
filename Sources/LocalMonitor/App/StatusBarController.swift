@@ -136,6 +136,7 @@ final class StatusBarController: NSObject {
     }
 }
 
+@MainActor
 private enum LocalMenuBarDisplay {
     static let statusHeight: CGFloat = 22
     static let horizontalPadding: CGFloat = 2

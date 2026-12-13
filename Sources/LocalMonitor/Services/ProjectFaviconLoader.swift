@@ -2,19 +2,21 @@ import AppKit
 import Foundation
 
 struct ProjectFaviconLoader {
-    typealias Fetch = (URLRequest) async throws -> (Data, URLResponse)
-    private let fetch: (URLRequest, Int) async throws -> (Data, URLResponse)
+    typealias Fetch = @MainActor (URLRequest) async throws -> (Data, URLResponse)
+    private let fetch: @MainActor (URLRequest, Int) async throws -> (Data, URLResponse)
 
     init() {
         fetch = Self.fetchLimited
     }
 
-    init(fetch: @escaping Fetch) {
+    @MainActor init(fetch: @escaping Fetch) {
         self.fetch = { request, _ in try await fetch(request) }
     }
 
     private static func fetchLimited(_ request: URLRequest, limit: Int) async throws -> (Data, URLResponse) {
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        guard await ProjectHTTP.retries.canRequest(request) else { throw URLError(.resourceUnavailable) }
+        let (bytes, response) = try await ProjectHTTP.icons.bytes(for: request)
+        if let http = response as? HTTPURLResponse { await ProjectHTTP.retries.record(http, for: request) }
         defer { bytes.task.cancel() }
         guard isSuccessful(response), response.expectedContentLength <= Int64(limit) else {
             throw URLError(.badServerResponse)
@@ -28,14 +30,14 @@ struct ProjectFaviconLoader {
     }
 
     @MainActor
-    func load(for project: LocalProject) async -> NSImage? {
+    func load(for project: LocalProject, allowExternal: Bool = false) async -> NSImage? {
         guard let pageURL = project.localURL else { return nil }
 
         do {
             var pageRequest = Self.request(for: pageURL)
             pageRequest.setValue("text/html", forHTTPHeaderField: "Accept")
             let (data, response) = try await fetch(pageRequest, 512_000)
-            guard !Task.isCancelled, Self.isSuccessful(response), data.count <= 512_000 else { return nil }
+            guard !Task.isCancelled, ProjectHTTP.sameOrigin(pageRequest.url, response.url), Self.isSuccessful(response), data.count <= 512_000 else { return nil }
 
             var documentURL = response.url ?? pageURL
             // Restore the virtual host after connecting through native loopback DNS.
@@ -46,13 +48,18 @@ struct ProjectFaviconLoader {
                 documentURL = components?.url ?? pageURL
             }
 
-            let html = String(decoding: data, as: UTF8.self)
-            for iconURL in Self.iconURLs(in: html, pageURL: documentURL).prefix(6) {
+            let urls = await Self.declarations(in: data, document: documentURL)
+            let local = urls.filter { ProjectHTTP.sameOrigin(pageURL, $0) }
+            let external = allowExternal ? urls.filter { !ProjectHTTP.sameOrigin(pageURL, $0) } : []
+            for iconURL in (local + external).prefix(6) {
                 guard !Task.isCancelled else { return nil }
                 do {
-                    let (iconData, iconResponse) = try await fetch(Self.request(for: iconURL), 2_000_000)
-                    guard !Task.isCancelled, Self.isSuccessful(iconResponse), iconData.count <= 2_000_000,
-                          let image = NSImage(data: iconData), image.size.width > 0, image.size.height > 0 else {
+                    let request = Self.request(for: iconURL)
+                    let (iconData, iconResponse) = try await fetch(request, 2_000_000)
+                    guard !Task.isCancelled, ProjectHTTP.sameOrigin(request.url, iconResponse.url),
+                          Self.isSuccessful(iconResponse), iconData.count <= 2_000_000,
+                          let png = await Self.thumbnail(iconData),
+                          let image = NSImage(data: png), image.size.width > 0, image.size.height > 0 else {
                         continue
                     }
                     return image
@@ -68,11 +75,20 @@ struct ProjectFaviconLoader {
         return nil
     }
 
+    private static func declarations(in data: Data, document: URL) async -> [URL] {
+        iconURLs(in: String(decoding: data, as: UTF8.self), pageURL: document)
+    }
+
+    private static func thumbnail(_ data: Data) async -> Data? {
+        ProjectIconIndex.thumbnail(data)
+    }
+
     static func request(for url: URL) -> URLRequest {
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         if url.host?.hasSuffix(".localhost") == true { components?.host = "127.0.0.1" }
         var request = URLRequest(url: components?.url ?? url, timeoutInterval: 3)
-        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        // A virtual host shares its loopback URL with other tenants. Avoid reusing their cached pages.
+        request.cachePolicy = url.host?.hasSuffix(".localhost") == true ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
         if let host = url.host {
             let authority = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
             request.setValue(authority + (url.port.map { ":\($0)" } ?? ""), forHTTPHeaderField: "Host")

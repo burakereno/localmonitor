@@ -28,23 +28,47 @@ struct ProjectResourceState: Equatable {
     var samples: [ProjectResourceSample] = []
     var warning: String?
     var lastNotification: Date?
+    private var window: [ProjectResourceSample] = []
+    private var session: [Int32: Date] = [:]
+
+    mutating func beginSession(_ processes: [Int32: Date]) {
+        guard session != processes else { return }
+        session = processes
+        window.removeAll()
+        warning = nil
+    }
+
+    func shouldSample(at date: Date) -> Bool {
+        guard let previous = window.last else { return true }
+        let elapsed = date.timeIntervalSince(previous.date)
+        return elapsed < 0 || elapsed >= 5
+    }
 
     mutating func record(
         _ sample: ProjectResourceSample,
         settings: ProjectReliabilitySettings,
         alerts: ProjectResourceAlertPreferences = .init()
     ) -> String? {
+        if let previous = window.last {
+            let elapsed = sample.date.timeIntervalSince(previous.date)
+            if elapsed < 0 || elapsed > 120 {
+                window.removeAll()
+                warning = nil
+            } else if elapsed < 5 { return nil }
+        }
+        window.append(sample)
+        window = Array(window.suffix(5))
         samples.append(sample)
         samples = Array(samples.suffix(40))
         let limits = settings.validated
-        let recent = samples.suffix(3)
+        let recent = window.suffix(3)
         var memoryLimitWarning: String?
         var memoryGrowthWarning: String?
         var cpuWarning: String?
         if recent.count == 3, recent.allSatisfy({ $0.memoryBytes > Int64(limits.memoryWarningMB) * 1_048_576 }) {
             memoryLimitWarning = "Memory usage stayed above \(limits.memoryWarningMB) MB. Inspect or stop this project."
         } else {
-            let growth = Array(samples.suffix(5))
+            let growth = window
             if growth.count == 5, zip(growth, growth.dropFirst()).allSatisfy({ $1.memoryBytes > $0.memoryBytes }),
                growth.last!.memoryBytes - growth.first!.memoryBytes > 512 * 1_048_576 {
                 memoryGrowthWarning = "Memory is continuously growing (over 512 MB across five samples). Inspect this project's child processes."

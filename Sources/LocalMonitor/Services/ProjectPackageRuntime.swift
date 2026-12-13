@@ -86,7 +86,8 @@ struct ProjectLaunchEnvironment: Equatable {
 
 struct ProjectPackageRuntimeResolver {
     var shimRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Local Monitor/PackageManagers", isDirectory: true)
+        .appendingPathComponent(AppStoragePaths.directory, isDirectory: true)
+        .appendingPathComponent("PackageManagers", isDirectory: true)
     var candidateDirectories: [URL]? = nil
     var allowCorepack = true
 

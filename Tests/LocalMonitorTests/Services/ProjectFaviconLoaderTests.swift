@@ -146,37 +146,81 @@ struct ProjectFaviconLoaderTests {
         let localPNG = try faviconPNG(color: .systemRed)
         try localPNG.write(to: root.appendingPathComponent("public/favicon.png"))
         var project = makeProject(path: root.path)
-        var png = try faviconPNG(color: .systemGreen)
+        @MainActor final class Server {
+            var png: Data
+            var unavailable = false
+            init(_ image: Data) { png = image }
+        }
+        let server = Server(try faviconPNG(color: .systemGreen))
         var requests: [URLRequest] = []
-        var unavailable = false
         let cache = ProjectIconCache(faviconLoader: ProjectFaviconLoader { request in
             requests.append(request)
-            if unavailable { throw URLError(.cannotConnectToHost) }
+            if server.unavailable { throw URLError(.cannotConnectToHost) }
             let url = try #require(request.url)
-            let data = url.path == "" ? Data(#"<link rel="icon" href="/brand.png">"#.utf8) : png
+            let data = url.path == "" ? Data(#"<link rel="icon" href="/brand.png">"#.utf8) : server.png
             return (data, try httpResponse(url: url))
         }, storageDirectoryURL: root.appendingPathComponent("cache"))
+        await cache.refreshFavicons(for: [project])
         let fallback = try #require(cache.favicon(for: project)?.tiffRepresentation)
         let now = Date()
         for task in cache.refreshSiteFavicons(for: [project], at: now) { await task.value }
+        #expect(requests.isEmpty)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("public/favicon.png"))
+        await cache.refreshFavicons(for: [project])
+        let revision = cache.faviconRevision
+        for task in cache.refreshSiteFavicons(for: [project], at: now) { await task.value }
         let declared = try #require(cache.favicon(for: project)?.tiffRepresentation)
         #expect(declared != fallback)
-        #expect(cache.faviconRevision == 1)
+        #expect(cache.faviconRevision == revision + 1)
 
         for task in cache.refreshSiteFavicons(for: [project], at: now.addingTimeInterval(10)) { await task.value }
         #expect(requests.count == 2, "The menu refresh must not repeatedly fetch the same site.")
-        png = try faviconPNG(color: .systemBlue)
+        server.png = try faviconPNG(color: .systemBlue)
         project.port = 3026
         for task in cache.refreshSiteFavicons(for: [project], at: now.addingTimeInterval(20)) { await task.value }
         let updated = try #require(cache.favicon(for: project)?.tiffRepresentation)
         #expect(updated != declared)
         #expect(requests.last?.url?.port == 3026)
 
-        unavailable = true
+        server.unavailable = true
         for task in cache.refreshSiteFavicons(for: [project], at: now.addingTimeInterval(81)) { await task.value }
         #expect(cache.favicon(for: project)?.tiffRepresentation == updated)
         cache.refreshSiteFavicons(for: [])
         #expect(cache.favicon(for: project)?.tiffRepresentation == updated)
+    }
+
+    @Test
+    func externalIconRequestsRequireOptIn() async throws {
+        var hosts = [String]()
+        let png = try faviconPNG(color: .systemBlue)
+        let loader = ProjectFaviconLoader { request in
+            let url = try #require(request.url)
+            hosts.append(url.host ?? "")
+            let html = Data(#"<link rel="icon" href="https://cdn.example.com/icon.png">"#.utf8)
+            return (url.host == "localhost" ? html : png, try httpResponse(url: url))
+        }
+        #expect(await loader.load(for: makeProject()) == nil)
+        #expect(hosts == ["localhost"])
+        #expect(await loader.load(for: makeProject(), allowExternal: true) != nil)
+        #expect(hosts == ["localhost", "localhost", "cdn.example.com"])
+    }
+
+    @Test
+    func failedSitesBackOffAndShareInFlightWork() async throws {
+        var count = 0
+        let now = Date()
+        let cache = ProjectIconCache(faviconLoader: ProjectFaviconLoader { _ in
+            count += 1
+            throw URLError(.cannotConnectToHost)
+        })
+        let project = makeProject()
+        for elapsed in [0, 1, 60, 120, 180] {
+            let date = now.addingTimeInterval(Double(elapsed))
+            let tasks = cache.refreshSiteFavicons(for: [project], at: date)
+            cache.refreshSiteFavicons(for: [project], at: date)
+            for task in tasks { await task.value }
+        }
+        #expect(count == 3)
     }
 
     private func makeProject(path: String = "/tmp/favicon-fixture") -> LocalProject {

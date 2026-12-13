@@ -2,7 +2,6 @@ import Foundation
 
 enum ProjectDependencyGraph {
     static func order(for project: LocalProject, projects: [LocalProject]) throws -> [LocalProject] {
-        guard projects.count <= 128 else { throw ProjectReliabilityError.message("Too many projects in the dependency graph (maximum 128).") }
         let byID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var visiting = Set<UUID>(), visited = Set<UUID>()
         var ordered: [LocalProject] = []
@@ -10,6 +9,9 @@ enum ProjectDependencyGraph {
             if visited.contains(item.id) { return }
             guard visiting.insert(item.id).inserted else {
                 throw ProjectReliabilityError.message("Dependency cycle involving \(item.displayName). Remove the cycle in Project Settings.")
+            }
+            guard visiting.count + visited.count <= 128 else {
+                throw ProjectReliabilityError.message("Too many projects in the dependency graph (maximum 128).")
             }
             for id in item.reliability.dependencyProjectIDs {
                 guard let child = byID[id] else { throw ProjectReliabilityError.message("A dependency of \(item.displayName) was removed. Update Project Settings.") }
@@ -21,7 +23,7 @@ enum ProjectDependencyGraph {
         return ordered
     }
 
-    static func waitUntilReady(timeout: TimeInterval = 60, interval: Duration = .seconds(1),
+    @MainActor static func waitUntilReady(timeout: TimeInterval = 60, interval: Duration = .seconds(1),
                                 probe: () async throws -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         repeat {

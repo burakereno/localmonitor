@@ -122,7 +122,7 @@ final class WorkspaceLaunchTests: XCTestCase {
     }
 
     @MainActor
-    func testBrowserShortcutsUseTheProfilePortAndPreserveItsDefaultHostname() throws {
+    func testBrowserShortcutsUseTheProfilePortAndPreserveItsDefaultHostname() async throws {
         let fixture = try WorkspaceLaunchFixture()
         defer { fixture.cleanup() }
         var project = fixture.legacyProject()
@@ -135,6 +135,7 @@ final class WorkspaceLaunchTests: XCTestCase {
         let store = ProjectStore(storageDirectoryURL: fixture.root.appendingPathComponent("store"))
         store.save(ProjectLibrary(projects: [project]))
         let model = LocalMonitorModel(store: store, userDefaults: defaults)
+        await model.refresh()
         XCTAssertEqual(model.browserHostnames(for: project), ["catalog.localhost", "luma.localhost", "ritim.localhost"])
         XCTAssertEqual(model.browserURL(for: project, hostname: "luma.localhost")?.absoluteString, "http://luma.localhost:3201")
         XCTAssertNil(model.browserURL(for: project, hostname: "example.com"))
@@ -223,6 +224,12 @@ final class WorkspaceLaunchTests: XCTestCase {
         class Handler(BaseHTTPRequestHandler):
             def do_HEAD(self):
                 expected = 'mirayoga.localhost:' + str(self.server.server_port)
+                if self.path in ['/same', '/other']:
+                    self.send_response(307)
+                    host = '' if self.path == '/same' else 'http://localhost:' + str(self.server.server_port)
+                    self.send_header('Location', host + '/health?probe=1')
+                    self.end_headers()
+                    return
                 self.send_response(200 if self.headers.get('Host') == expected and self.path == '/health?probe=1' else 404)
                 self.end_headers()
         server = HTTPServer(('127.0.0.1', 0), Handler)
@@ -251,6 +258,16 @@ final class WorkspaceLaunchTests: XCTestCase {
         guard case .healthy(code: 200, milliseconds: _) = result else {
             XCTFail("Expected a healthy response from the customer Host, got \(result)")
             return
+        }
+        project.healthPath = "/same"
+        let same = await HealthChecker().check(project)
+        guard case .healthy(code: 200, milliseconds: _) = same else {
+            return XCTFail("The same-origin redirect should preserve the virtual host, got \(same)")
+        }
+        project.healthPath = "/other"
+        let other = await HealthChecker().check(project)
+        guard case .warning(code: 307, milliseconds: _) = other else {
+            return XCTFail("The redirected request should stay on the original host, got \(other)")
         }
     }
 

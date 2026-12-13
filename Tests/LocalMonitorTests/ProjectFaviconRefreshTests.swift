@@ -34,6 +34,7 @@ final class ProjectFaviconRefreshTests: XCTestCase {
         let model = LocalMonitorModel(store: store, userDefaults: defaults)
 
         try faviconData(color: .systemRed).write(to: faviconURL, options: .atomic)
+        await model.refresh()
         let originalAvatar = try renderAvatar(for: project, cache: model.iconCache)
 
         try faviconData(color: .systemBlue).write(to: faviconURL, options: .atomic)

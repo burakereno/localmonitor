@@ -106,7 +106,7 @@ final class ProjectStore {
         }
 
         return appSupport
-            .appendingPathComponent("Local Monitor", isDirectory: true)
+            .appendingPathComponent(AppStoragePaths.directory, isDirectory: true)
             .appendingPathComponent("projects.json")
     }
 }

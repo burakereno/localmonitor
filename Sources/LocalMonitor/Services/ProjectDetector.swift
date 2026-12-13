@@ -195,7 +195,7 @@ enum ProjectDetector {
             return "PORT={port} \(base)"
         case .vite, .astro, .sveltekit:
             let base = hasDev ? packageManager.devCommand : (hasStart ? packageManager.startCommand : packageManager.devCommand)
-            return "\(base)\(packageManager.scriptArguments("--host 0.0.0.0 --port {port}"))"
+            return "\(base)\(packageManager.scriptArguments("--host 127.0.0.1 --port {port}"))"
         case .remix, .nuxt:
             let base = hasDev ? packageManager.devCommand : (hasStart ? packageManager.startCommand : packageManager.devCommand)
             return "PORT={port} \(base)"
@@ -216,13 +216,24 @@ enum ProjectDetector {
         }
     }
 
+    static func sharesNetwork(_ command: String, for project: LocalProject) -> Bool? {
+        guard [.vite, .sveltekit, .astro].contains(project.kind) else { return nil }
+        let manager = project.packageManager
+        for base in [manager.devCommand, manager.startCommand] {
+            for host in ["127.0.0.1", "0.0.0.0"] where command == base + manager.scriptArguments("--host \(host) --port {port}") {
+                return host == "0.0.0.0"
+            }
+        }
+        return nil
+    }
+
     static func repairDetectedDefaults(in project: LocalProject) -> LocalProject {
         guard project.kind == .vite || project.kind == .expo,
               let package = readPackageJSON(in: project.folderURL) else { return project }
         var updated = project
         if project.kind == .vite,
            detectKind(folderURL: project.folderURL, dependencies: package.allDependencies) == .sveltekit,
-           project.commandTemplate == detectCommandTemplate(package: package, kind: .vite, packageManager: project.packageManager) {
+           sharesNetwork(project.commandTemplate, for: project) != nil {
             updated.kind = .sveltekit
         } else if project.kind == .expo, package.scripts["dev"] == nil, package.scripts["start"] != nil,
                   project.commandTemplate == "EXPO_DEVTOOLS_LISTEN_ADDRESS=0.0.0.0 PORT={port} \(project.packageManager.devCommand)" {

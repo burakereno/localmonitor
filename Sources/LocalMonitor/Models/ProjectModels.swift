@@ -117,7 +117,7 @@ enum ProjectKind: String, Codable, CaseIterable, Identifiable {
         case .nextjs:
             return [".next"]
         case .astro:
-            return [".astro", "dist", "node_modules/.vite"]
+            return [".astro", "node_modules/.vite"]
         case .hono, .vite, .remix, .sveltekit, .nuxt, .expo, .supabase, .prisma, .storybook, .unknown:
             return []
         }
@@ -336,8 +336,8 @@ struct LocalProject: Identifiable, Codable, Equatable {
         let cleanedPath = healthPath.hasPrefix("/") ? healthPath : "/\(healthPath)"
         guard var components = localURL.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) else { return nil }
         guard let endpoint = URLComponents(string: cleanedPath), endpoint.host == nil else { return nil }
-        components.path = endpoint.path
-        components.query = endpoint.query
+        components.percentEncodedPath = endpoint.percentEncodedPath
+        components.percentEncodedQuery = endpoint.percentEncodedQuery
         return components.url
     }
 
@@ -415,6 +415,8 @@ struct ProjectRuntimeState: Equatable {
     var processStartedAt: Date?
     var lastSeenRunningAt: Date?
     var lastMessage: String?
+    var lastFailure: String?
+    var ownershipWarning: String?
     var observedPort: Int?
     var logs: [String] = []
     var readiness = ProjectReadinessState()
@@ -681,6 +683,10 @@ struct DiscoveredPort: Identifiable, Equatable {
         return command
     }
 
+    var listensOnAllInterfaces: Bool {
+        ["*:", "0.0.0.0:", "[::]:", ":::"].contains(where: endpoint.hasPrefix)
+    }
+
     var safety: PortSafety {
         let commandText = command.lowercased()
         let commandLineText = (commandLine ?? "").lowercased()
@@ -858,7 +864,7 @@ enum AppPreference {
     static let refreshIntervalKey = "refreshInterval"
     static let showDockIconKey = "showDockIcon"
     static let showDockValuesKey = "showDockValues"
-    static let safeKillKey = "safeKill"
+    static let externalIconsKey = "externalSiteIcons"
     static let notificationsKey = "notifications"
     static let projectCPUAlertsKey = "projectCPUAlerts"
     static let projectMemoryAlertsKey = "projectMemoryAlerts"
@@ -892,10 +898,6 @@ enum AppPreference {
 
     static var openBrowserAfterStart: Bool {
         UserDefaults.standard.object(forKey: openBrowserAfterStartKey) as? Bool ?? true
-    }
-
-    static var safeKill: Bool {
-        UserDefaults.standard.object(forKey: safeKillKey) as? Bool ?? true
     }
 
     static var notifications: Bool {

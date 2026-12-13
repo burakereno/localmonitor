@@ -96,6 +96,20 @@ struct ReadinessIntegrationTests {
         #expect(fixture.state.readiness.hasResponded == false)
     }
 
+    @Test func aRepeatedHealthyResponseDoesNotRedrawThePanel() async throws {
+        let ok = HealthState.healthy(code: 200, milliseconds: 12)
+        let checker = ScriptedHealthChecker(responses: [ok, ok])
+        let fixture = try ReadinessFixture(checker: checker)
+        defer { fixture.cleanup() }
+        await fixture.model.checkReadiness(for: fixture.project, force: true)
+        var changes = 0
+        let sub = fixture.model.objectWillChange.sink { changes += 1 }
+        defer { sub.cancel() }
+        await fixture.model.checkReadiness(for: fixture.project, force: true)
+        #expect(await checker.callCount == 2)
+        #expect(changes == 0)
+    }
+
     @Test func overlappingRefreshesDoNotCountAsSeparateFailures() async throws {
         let checker = SuspendedHealthChecker()
         let fixture = try ReadinessFixture(checker: checker)

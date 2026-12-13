@@ -2,27 +2,26 @@ import AppKit
 import CryptoKit
 import Foundation
 
-@MainActor
-struct ProjectFaviconStore {
+struct ProjectFaviconStore: Sendable {
     private let directoryURL: URL?
-    private let fileManager = FileManager.default
+    private var fileManager: FileManager { .default }
 
     init(directoryURL: URL? = nil) {
         self.directoryURL = directoryURL ?? FileManager.default
             .urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("Local Monitor/Favicons", isDirectory: true)
+            .appendingPathComponent(AppStoragePaths.directory, isDirectory: true)
+            .appendingPathComponent("Favicons", isDirectory: true)
     }
 
-    func image(for projectPath: String) -> NSImage? {
+    func data(for projectPath: String) -> Data? {
         guard let url = fileURL(for: projectPath),
               let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
               let size = values.fileSize, size <= 2_000_000,
-              let data = try? Data(contentsOf: url), data.count <= 2_000_000,
-              let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
-        return image
+              let data = try? Data(contentsOf: url), data.count <= 2_000_000 else { return nil }
+        return data
     }
 
-    func save(_ image: NSImage, for projectPath: String) {
+    @MainActor func save(_ image: NSImage, for projectPath: String) {
         guard let url = fileURL(for: projectPath),
               let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
               let data = bitmap.representation(using: .png, properties: [:]), data.count <= 2_000_000 else { return }

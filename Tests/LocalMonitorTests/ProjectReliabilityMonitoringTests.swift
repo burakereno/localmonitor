@@ -38,14 +38,29 @@ struct ProjectReliabilityMonitoringTests {
         #expect(state.warning?.contains("Memory usage") == true)
     }
 
+    @Test func aNewSessionDoesNotReuseThePreviousProcessSample() {
+        var state = ProjectResourceState()
+        let now = Date()
+        state.beginSession([10: now])
+        _ = state.record(.init(date: now, cpuPercent: 2, memoryBytes: 1024, processCount: 1), settings: .init())
+        #expect(!state.shouldSample(at: now.addingTimeInterval(1)))
+        state.beginSession([20: now])
+        #expect(state.shouldSample(at: now.addingTimeInterval(1)))
+        #expect(state.samples.count == 1)
+    }
+
     @Test func detectsGrowingMemoryAndCpuThresholds() {
+        let start = Date()
         var state = ProjectResourceState()
         for index in 0..<5 {
-            _ = state.record(.init(cpuPercent: 0, memoryBytes: Int64(index + 1) * 150 * 1_048_576, processCount: 1), settings: .init())
+            _ = state.record(.init(date: start.addingTimeInterval(Double(index * 15)), cpuPercent: 0, memoryBytes: Int64(index + 1) * 150 * 1_048_576, processCount: 1), settings: .init())
         }
         #expect(state.warning?.contains("continuously growing") == true)
         state = ProjectResourceState()
-        for _ in 0..<3 { _ = state.record(.init(cpuPercent: 400, memoryBytes: 100, processCount: 1), settings: .init()) }
+        for index in 0..<3 {
+            _ = state.record(.init(date: start.addingTimeInterval(Double(index * 15)), cpuPercent: 400,
+                                   memoryBytes: 100, processCount: 1), settings: .init())
+        }
         #expect(state.warning?.contains("CPU usage") == true)
     }
 

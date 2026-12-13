@@ -1,6 +1,7 @@
 import Foundation
 
 struct ProjectReliabilitySettings: Codable, Equatable {
+    static let maximumKeys = 256
     var requiredEnvironmentKeys: [String] = []
     var environmentMode = "auto"
     var dependencyProjectIDs: [UUID] = []
@@ -29,7 +30,7 @@ struct ProjectReliabilitySettings: Codable, Equatable {
 
     var validated: Self {
         var copy = self
-        copy.requiredEnvironmentKeys = Array(Set(requiredEnvironmentKeys.filter(Self.validEnvironmentKey))).sorted().prefix(256).map { $0 }
+        copy.requiredEnvironmentKeys = Array(Set(requiredEnvironmentKeys.filter(Self.validEnvironmentKey))).sorted().prefix(Self.maximumKeys).map { $0 }
         copy.environmentMode = environmentMode.range(of: #"^[A-Za-z0-9_-]{1,40}$"#, options: .regularExpression) != nil ? environmentMode : "auto"
         copy.dependencyProjectIDs = Array(Set(dependencyProjectIDs)).sorted { $0.uuidString < $1.uuidString }
         copy.composeServices = Array(Set(composeServices.filter { $0.range(of: #"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"#, options: .regularExpression) != nil })).sorted()

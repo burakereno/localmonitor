@@ -79,6 +79,18 @@ enum UpdateSecurity {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    static func acknowledgeLaunch(arguments: [String] = ProcessInfo.processInfo.arguments,
+                                  bundle: Bundle = .main) {
+        guard let i = arguments.firstIndex(of: "--localmonitor-update"), i + 1 < arguments.count,
+              let id = UUID(uuidString: arguments[i + 1]),
+              let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("localmonitor-update-\(id.uuidString)", isDirectory: true)
+        let receipt = [id.uuidString, version, bundle.bundleURL.standardizedFileURL.path,
+                       String(ProcessInfo.processInfo.processIdentifier)].joined(separator: "\n") + "\n"
+        try? Data(receipt.utf8).write(to: directory.appendingPathComponent("ready"), options: .withoutOverwriting)
+    }
+
     static func launchInstaller(
         parentPID: Int32,
         dmgURL: URL,
@@ -90,6 +102,10 @@ enum UpdateSecurity {
         expectedSHA256: String
     ) throws {
         let workDirectory = dmgURL.deletingLastPathComponent()
+        let token = String(workDirectory.lastPathComponent.dropFirst("localmonitor-update-".count))
+        guard let id = UUID(uuidString: token), workDirectory.lastPathComponent == "localmonitor-update-\(id.uuidString)" else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
         let scriptURL = workDirectory.appendingPathComponent("install-update.sh")
         try installerScript.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(
@@ -110,11 +126,35 @@ enum UpdateSecurity {
             burakTeamIdentifier,
             expectedSHA256,
             workDirectory.path,
+            id.uuidString,
         ]
         try process.run()
     }
 
-    private static let installerScript = #"""
+    static let launchCheck = #"""
+    launch_confirmed() {
+        local receipt="$WORK_DIR/ready" nonce version path pid
+        [ -f "$receipt" ] && [ ! -L "$receipt" ] || return 1
+        {
+            IFS= read -r nonce && IFS= read -r version && IFS= read -r path && IFS= read -r pid
+        } < "$receipt" || return 1
+        [ "$nonce" = "$TOKEN" ] && [ "$version" = "$EXPECTED_VERSION" ] &&
+            [ "$path" = "$TARGET" ] && [[ "$pid" =~ ^[1-9][0-9]*$ ]] &&
+            /bin/kill -0 "$pid" 2>/dev/null &&
+            [ "$(/bin/ps -ww -p "$pid" -o comm=)" = "$TARGET/Contents/MacOS/$EXECUTABLE_NAME" ]
+    }
+    """#
+
+    static let restoreBackup = #"""
+    restore_backup() {
+        if [ -d "$BACKUP_APP" ]; then
+            /bin/rm -rf "$TARGET"
+            /bin/mv "$BACKUP_APP" "$TARGET" 2>/dev/null || true
+        fi
+    }
+    """#
+
+    static let installerScript = #"""
     #!/bin/bash
     set -uo pipefail
 
@@ -129,6 +169,8 @@ enum UpdateSecurity {
     EXPECTED_SHA256="$9"
     shift 9
     WORK_DIR="$1"
+    TOKEN="$2"
+    \#(launchCheck)
 
     LOG="$WORK_DIR/install.log"
     MOUNT_POINT="$WORK_DIR/mount"
@@ -147,19 +189,14 @@ enum UpdateSecurity {
         /bin/rmdir "$MOUNT_POINT" 2>/dev/null || true
     }
 
-    restore_backup() {
-        if [ -d "$BACKUP_APP" ]; then
-            /bin/rm -rf "$TARGET"
-            /bin/mv "$BACKUP_APP" "$TARGET" 2>/dev/null || true
-        fi
-    }
+    \#(restoreBackup)
 
     rollback() {
         cleanup_mount
         /bin/rm -rf "$STAGED_APP"
         restore_backup
         if [ -d "$TARGET" ]; then
-            /usr/bin/open "$TARGET" 2>/dev/null || true
+            /usr/bin/open -n "$TARGET" 2>/dev/null || true
         fi
     }
 
@@ -227,10 +264,12 @@ enum UpdateSecurity {
     fi
     /bin/mv "$STAGED_APP" "$TARGET" || fail "could not install staged app"
 
-    /usr/bin/open "$TARGET" || fail "could not request app launch"
+    /usr/bin/open -n "$TARGET" --args --localmonitor-update "$TOKEN" || fail "could not request app launch"
     LAUNCHED=0
-    for _ in $(/usr/bin/seq 1 100); do
-        if /usr/bin/pgrep -x "$EXECUTABLE_NAME" >/dev/null 2>&1; then
+    for _ in $(/usr/bin/seq 1 200); do
+        if launch_confirmed; then
+            /bin/sleep 1
+            launch_confirmed || fail "new app exited during startup"
             LAUNCHED=1
             break
         fi

@@ -105,7 +105,8 @@ struct DashboardWindowView: View {
     }
 
     private func projectStatusText(project: LocalProject, state: ProjectRuntimeState) -> String {
-        guard healthChecks else { return state.status.displayName }
-        return model.healthStates[project.id]?.displayName ?? state.status.displayName
+        guard healthChecks, state.observedPort == project.port,
+              let health = model.healthStates[project.id], health != .unknown else { return state.status.displayName }
+        return "\(state.status.displayName) · HTTP \(health.displayName)"
     }
 }

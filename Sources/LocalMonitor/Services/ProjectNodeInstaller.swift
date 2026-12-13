@@ -1,8 +1,8 @@
 import Foundation
 
 /// Downloads only after an explicit installation request. Normal launch discovery stays offline.
-struct ProjectNodeInstaller {
-    var loadReleaseIndex: () async throws -> Data = {
+struct ProjectNodeInstaller: Sendable {
+    var loadReleaseIndex: @Sendable () async throws -> Data = {
         let url = URL(string: "https://nodejs.org/dist/index.json")!
         let (data, response) = try await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 20))
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
@@ -11,7 +11,7 @@ struct ProjectNodeInstaller {
         }
         return data
     }
-    var execute: (String, URL) async throws -> ShellResult = { command, folder in
+    var execute: @Sendable (String, URL) async throws -> ShellResult = { command, folder in
         try await Shell.run("/bin/zsh", arguments: ["-lc", command], timeout: 300,
                             directory: folder, maximumOutputBytes: 32_768)
     }

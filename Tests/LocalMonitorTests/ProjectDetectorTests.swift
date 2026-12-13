@@ -63,7 +63,7 @@ final class ProjectDetectorTests: XCTestCase {
         let result = ProjectDetector.detect(folderURL: folder, preferredPort: 5173)
 
         XCTAssertEqual(result.kind, .vite)
-        XCTAssertEqual(result.commandTemplate, "npm run dev -- --host 0.0.0.0 --port {port}")
+        XCTAssertEqual(result.commandTemplate, "npm run dev -- --host 127.0.0.1 --port {port}")
         XCTAssertTrue(result.suggestedPresets.contains { $0.title == "Storybook" && $0.port == 6006 })
     }
 
@@ -83,7 +83,7 @@ final class ProjectDetectorTests: XCTestCase {
 
         XCTAssertEqual(result.kind, .astro)
         XCTAssertEqual(result.packageManager, .pnpm)
-        XCTAssertEqual(result.commandTemplate, "pnpm dev --host 0.0.0.0 --port {port}")
+        XCTAssertEqual(result.commandTemplate, "pnpm dev --host 127.0.0.1 --port {port}")
     }
 
     func testSvelteKitTakesPrecedenceOverItsViteDependency() throws {
@@ -96,6 +96,14 @@ final class ProjectDetectorTests: XCTestCase {
         let legacy = LocalProject(name: "web", path: folder.path, kind: .vite, packageManager: .npm,
                                   port: 5173, commandTemplate: detection.commandTemplate)
         XCTAssertEqual(ProjectDetector.repairDetectedDefaults(in: legacy).kind, .sveltekit)
+        XCTAssertEqual(ProjectDetector.sharesNetwork(legacy.commandTemplate, for: legacy), false)
+        var shared = legacy
+        shared.commandTemplate = "npm run dev -- --host 0.0.0.0 --port {port}"
+        XCTAssertEqual(ProjectDetector.sharesNetwork(shared.commandTemplate, for: shared), true)
+        XCTAssertEqual(ProjectDetector.repairDetectedDefaults(in: shared).commandTemplate, shared.commandTemplate)
+        shared.commandTemplate += " --custom"
+        XCTAssertNil(ProjectDetector.sharesNetwork(shared.commandTemplate, for: shared))
+        XCTAssertEqual(ProjectDetector.repairDetectedDefaults(in: shared), shared)
     }
 
     func testExpoWithOnlyAStartScriptRepairsOnlyTheGeneratedTemplate() throws {

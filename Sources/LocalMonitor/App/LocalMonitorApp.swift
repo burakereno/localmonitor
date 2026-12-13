@@ -22,6 +22,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        model.confirmExternalStop = { port in
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Stop \(port.command) on port \(port.port)?"
+            alert.informativeText = [
+                "Local Monitor didn’t start this process. Stopping it may affect other projects.",
+                port.projectName, "PID \(port.pid)", port.workingDirectory
+            ].compactMap { $0 }.joined(separator: "\n")
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Stop Process")
+            return alert.runModal() == .alertSecondButtonReturn
+        }
         if LocalMonitorPreview.showIfRequested(model: model) {
             model.start()
             return
@@ -31,6 +43,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DockIconController.shared.start(model: model)
         model.start()
         UpdateChecker.shared.start()
+        if ProcessInfo.processInfo.arguments.contains("--localmonitor-update") {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                UpdateSecurity.acknowledgeLaunch()
+            }
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

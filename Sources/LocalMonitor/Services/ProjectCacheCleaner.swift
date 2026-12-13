@@ -1,6 +1,20 @@
 import Darwin
 import Foundation
 
+enum CleanRestartError: LocalizedError {
+    case unsafePath(String)
+    case removeFailed(String, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsafePath(let path):
+            return "Unsafe cache path skipped: \(path)"
+        case .removeFailed(let path, let message):
+            return "Could not remove \(path): \(message)"
+        }
+    }
+}
+
 enum ProjectCacheCleaner {
     static func remove(relativePaths: [String], in directory: URL) throws -> [String] {
         let root = directory.resolvingSymlinksInPath().standardizedFileURL

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct ProjectCardView: View {
+struct ProjectCardView: View, Equatable {
     let project: LocalProject
     let state: ProjectRuntimeState
     let identity: ProjectIdentity?
@@ -9,6 +9,7 @@ struct ProjectCardView: View {
     let conflict: DiscoveredPort?
     let cleanRestartState: CleanRestartState?
     let cacheState: ProjectCacheState?
+    let sharesNetwork: Bool
     var resourceState: ProjectResourceState? = nil
     var isInstalling = false
     var nodeInstallation: ProjectNodeInstallationState? = nil
@@ -17,7 +18,7 @@ struct ProjectCardView: View {
     let onStart: () -> Void
     let onStop: () -> Void
     let onRestart: () -> Void
-    let onCleanRestart: () -> Void
+    let onCleanRestart: (Bool) -> Void
     let onOpen: () -> Void
     let onOpenHostname: (String) -> Void
     let onCopyURL: () -> Void
@@ -25,6 +26,16 @@ struct ProjectCardView: View {
     let onWorkspaceApps: () -> Void
     let onInstallNode: () -> Void
     let onCancelNodeInstallation: () -> Void
+
+    // Actions always address the same model and project. Ignore closure identity on refresh.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.project == rhs.project && lhs.state == rhs.state && lhs.identity == rhs.identity
+            && lhs.preflight == rhs.preflight && lhs.conflict == rhs.conflict
+            && lhs.cleanRestartState == rhs.cleanRestartState && lhs.cacheState == rhs.cacheState
+            && lhs.sharesNetwork == rhs.sharesNetwork && lhs.resourceState == rhs.resourceState
+            && lhs.isInstalling == rhs.isInstalling && lhs.nodeInstallation == rhs.nodeInstallation
+            && lhs.nodeInstallDisabled == rhs.nodeInstallDisabled && lhs.browserHostnames == rhs.browserHostnames
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -94,13 +105,40 @@ struct ProjectCardView: View {
                 IconActionButton(systemName: "doc.text.magnifyingglass", help: "Requirements, Diagnostics & Logs", action: onLogs)
             }
 
+            if let progress = cleanRestartState, progress.operation == .restart || progress.phase == .failed {
+                CleanRestartProgressView(state: progress)
+            }
+            if state.status == .crashed, let failure = state.lastFailure, failure != preflight?.summary {
+                Text(failure).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+
+            if let warning = state.ownershipWarning {
+                Text(warning).font(.caption).foregroundStyle(.orange)
+            }
+            if sharesNetwork {
+                Label("Listening on all network interfaces", systemImage: "network")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+
             if project.kind.supportsCleanRestart {
                 CacheControlRowView(
                     cacheState: cacheState,
                     operationState: cacheOperationState,
-                    action: onCleanRestart
+                    action: { onCleanRestart(false) }
                 )
-                .disabled(isPreparing)
+                .contextMenu {
+                    if project.kind == .astro {
+                        Button("Clean Cache and Delete dist…", role: .destructive) {
+                            let alert = NSAlert()
+                            alert.messageText = "Delete the cache and all files in dist?"
+                            alert.informativeText = project.folderURL.appendingPathComponent("dist").path
+                            alert.addButton(withTitle: "Cancel")
+                            alert.addButton(withTitle: "Delete")
+                            if alert.runModal() == .alertSecondButtonReturn { onCleanRestart(true) }
+                        }
+                    }
+                }
+                .disabled(isPreparing || cleanRestartState?.isActive == true)
             }
 
             if isInstalling { Text("Installing dependencies…").font(.caption).foregroundStyle(.secondary) }
@@ -711,7 +749,7 @@ struct CleanRestartProgressView: View {
                 Text(state.message)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(tint)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 Spacer()
             }
@@ -839,13 +877,16 @@ final class ProjectIconCache: ObservableObject {
 
     @Published private(set) var faviconRevision = 0
 
-    private var faviconCache: [String: FaviconCacheEntry] = [:]
+    private var faviconCache: [String: NSImage] = [:]
+    private var localPaths = Set<String>()
     private var frameworkLogoCache: [String: NSImage] = [:]
     private let faviconLoader: ProjectFaviconLoader
     private let faviconStore: ProjectFaviconStore
-    private let localFaviconResolver = ProjectLocalFaviconResolver()
+    private let index = ProjectIconIndex()
     private var siteFavicons: [String: NSImage] = [:]
     private var siteURLs: [String: URL] = [:]
+    private var siteFailures: [String: Int] = [:]
+    private var externalIcons = false
     private var siteRefreshDates: [String: Date] = [:]
     private var siteRefreshTasks: [String: Task<Void, Never>] = [:]
 
@@ -855,61 +896,39 @@ final class ProjectIconCache: ObservableObject {
     }
 
     func favicon(for project: LocalProject) -> NSImage? {
-        let key = project.path
-        if let image = siteFavicons[key] { return image }
-        if let cached = faviconCache[key] {
-            return cached.image
-        }
-
-        let snapshot = faviconSnapshot(for: project)
-        let image = snapshot.files
-            .lazy
-            .compactMap { self.loadFavicon(from: $0.url) }
-            .first ?? faviconStore.image(for: key)
-        faviconCache[key] = FaviconCacheEntry(snapshot: snapshot, image: image)
-        return image
+        if localPaths.contains(project.path) { return faviconCache[project.path] }
+        return siteFavicons[project.path] ?? faviconCache[project.path]
     }
 
-    func refreshFavicons(for projects: [LocalProject], pruneMissing: Bool = true) {
+    func refreshFavicons(for projects: [LocalProject], pruneMissing: Bool = true) async {
+        let changes = await index.changes(for: projects, store: faviconStore, prune: pruneMissing)
         if pruneMissing {
-            let projectPaths = Set(projects.map(\.path))
-            faviconCache = faviconCache.filter { projectPaths.contains($0.key) }
-            siteFavicons = siteFavicons.filter { projectPaths.contains($0.key) }
-            faviconStore.retainImages(for: projectPaths)
+            let keys = Set(projects.map(\.path))
+            faviconCache = faviconCache.filter { keys.contains($0.key) }
+            siteFavicons = siteFavicons.filter { keys.contains($0.key) }
+            localPaths.formIntersection(keys)
         }
-
-        var didChange = false
-
-        for project in projects {
-            let key = project.path
-            guard let cached = faviconCache[key] else { continue }
-
-            let snapshot = faviconSnapshot(for: project)
-            guard snapshot != cached.snapshot else { continue }
-
-            let refreshedImage = snapshot.files
-                .lazy
-                .compactMap { self.loadFavicon(from: $0.url) }
-                .first ?? faviconStore.image(for: key)
-
-            if let refreshedImage {
-                faviconCache[key] = FaviconCacheEntry(snapshot: snapshot, image: refreshedImage)
-                didChange = true
-            } else if snapshot.files.isEmpty {
-                faviconCache[key] = FaviconCacheEntry(snapshot: snapshot, image: nil)
-                didChange = didChange || cached.image != nil
-            }
+        var changed = false
+        for (key, icon) in changes {
+            let image = icon.bytes.flatMap(NSImage.init(data:))
+            if icon.local, image != nil { localPaths.insert(key) } else { localPaths.remove(key) }
+            if image != nil || faviconCache[key] != nil { changed = true }
+            faviconCache[key] = image
         }
-
-        if didChange {
-            faviconRevision &+= 1
-        }
+        if changed { faviconRevision &+= 1 }
     }
 
     @discardableResult
-    func refreshSiteFavicons(for projects: [LocalProject], at now: Date = Date()) -> [Task<Void, Never>] {
+    func refreshSiteFavicons(for projects: [LocalProject], at now: Date = Date(), allowExternal: Bool = false) -> [Task<Void, Never>] {
+        if allowExternal != externalIcons {
+            for task in siteRefreshTasks.values { task.cancel() }
+            siteRefreshTasks.removeAll()
+            siteFailures.removeAll()
+            siteRefreshDates.removeAll()
+            externalIcons = allowExternal
+        }
         var activeURLs: [String: URL] = [:]
-        for project in projects where activeURLs[project.path] == nil {
+        for project in projects where activeURLs[project.path] == nil && !localPaths.contains(project.path) {
             activeURLs[project.path] = project.localURL
         }
         for (path, task) in siteRefreshTasks where siteURLs[path] != activeURLs[path] {
@@ -917,19 +936,29 @@ final class ProjectIconCache: ObservableObject {
             siteRefreshTasks.removeValue(forKey: path)
         }
         siteRefreshDates = siteRefreshDates.filter { siteURLs[$0.key] == activeURLs[$0.key] && activeURLs[$0.key] != nil }
+        siteFailures = siteFailures.filter { siteRefreshDates[$0.key] != nil }
         siteURLs = activeURLs
 
-        for project in projects {
+        let queue = projects.sorted {
+            (siteRefreshDates[$0.path] ?? .distantPast) < (siteRefreshDates[$1.path] ?? .distantPast)
+        }
+        for project in queue {
+            if siteRefreshTasks.count >= 4 { break }
             let key = project.path
-            guard let siteURL = activeURLs[key], siteRefreshTasks[key] == nil,
-                  siteRefreshDates[key].map({ now.timeIntervalSince($0) >= 60 }) ?? true else { continue }
+            let cooldown = 60.0 * Double(1 << max(0, (siteFailures[key] ?? 0) - 1))
+            guard let siteURL = activeURLs[key], project.localURL == siteURL, siteRefreshTasks[key] == nil,
+                  siteRefreshDates[key].map({ now.timeIntervalSince($0) >= cooldown }) ?? true else { continue }
             siteRefreshDates[key] = now
             siteRefreshTasks[key] = Task { [weak self, faviconLoader] in
-                let image = await faviconLoader.load(for: project)
+                let image = await faviconLoader.load(for: project, allowExternal: allowExternal)
                 guard let self, !Task.isCancelled, self.siteURLs[key] == siteURL else { return }
                 self.siteRefreshTasks.removeValue(forKey: key)
                 // Keep the last usable icon when a dev server is temporarily unavailable.
-                guard let image else { return }
+                guard let image else {
+                    self.siteFailures[key] = min(5, (self.siteFailures[key] ?? 0) + 1)
+                    return
+                }
+                self.siteFailures.removeValue(forKey: key)
                 if self.siteFavicons[key]?.tiffRepresentation != image.tiffRepresentation {
                     self.siteFavicons[key] = image
                     self.faviconStore.save(image, for: key)
@@ -961,135 +990,6 @@ final class ProjectIconCache: ObservableObject {
         return image
     }
 
-    private func loadFavicon(from url: URL) -> NSImage? {
-        guard
-            let image = NSImage(contentsOf: url),
-            image.size.width > 0,
-            image.size.height > 0
-        else {
-            return nil
-        }
-
-        return image
-    }
-
-    private func faviconSnapshot(for project: LocalProject) -> FaviconSnapshot {
-        let files = faviconURLs(for: project).map { url in
-            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-            return FaviconFileSignature(
-                url: url,
-                modificationDate: attributes?[.modificationDate] as? Date,
-                fileSize: (attributes?[.size] as? NSNumber)?.uint64Value,
-                fileNumber: (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
-            )
-        }
-
-        return FaviconSnapshot(files: files)
-    }
-
-    private func faviconURLs(for project: LocalProject) -> [URL] {
-        let root = URL(fileURLWithPath: project.path, isDirectory: true)
-        let exactCandidates = [
-            "public/favicon.png",
-            "public/favicon512.png",
-            "public/favicon64.png",
-            "public/apple-touch-icon.png",
-            "public/icon.png",
-            "src/app/icon.png",
-            "src/app/favicon.ico",
-            "app/icon.png",
-            "app/favicon.ico",
-            "favicon.png",
-            "favicon.ico",
-            "public/favicon.svg",
-            "public/icon.svg",
-            "src/app/icon.svg",
-            "app/icon.svg",
-            "favicon.svg",
-            "favicon.ico"
-        ]
-
-        let exactURLs = exactCandidates
-            .map { root.appendingPathComponent($0) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-
-        var seen = Set<URL>()
-        return (localFaviconResolver.iconURLs(for: project) + exactURLs + discoveredFaviconURLs(in: root))
-            .filter { seen.insert($0).inserted }
-    }
-
-    private func discoveredFaviconURLs(in root: URL) -> [URL] {
-        let searchRoots = [
-            root.appendingPathComponent("public", isDirectory: true),
-            root.appendingPathComponent("src/app", isDirectory: true),
-            root.appendingPathComponent("app", isDirectory: true),
-            root
-        ]
-
-        var seen = Set<String>()
-        var urls: [URL] = []
-
-        for directory in searchRoots {
-            guard
-                let contents = try? FileManager.default.contentsOfDirectory(
-                    at: directory,
-                    includingPropertiesForKeys: nil
-                )
-            else {
-                continue
-            }
-
-            for url in contents where isFaviconCandidate(url) {
-                guard !seen.contains(url.path) else { continue }
-                seen.insert(url.path)
-                urls.append(url)
-            }
-        }
-
-        return urls.sorted { lhs, rhs in
-            faviconPriority(lhs) < faviconPriority(rhs)
-        }
-    }
-
-    private func isFaviconCandidate(_ url: URL) -> Bool {
-        let name = url.deletingPathExtension().lastPathComponent.lowercased()
-        let ext = url.pathExtension.lowercased()
-        let supportedExtensions = ["png", "jpg", "jpeg", "ico", "svg"]
-
-        return supportedExtensions.contains(ext)
-            && (name.contains("favicon") || name == "icon" || name.contains("apple-touch-icon"))
-    }
-
-    private func faviconPriority(_ url: URL) -> Int {
-        switch url.pathExtension.lowercased() {
-        case "png":
-            return 0
-        case "jpg", "jpeg":
-            return 1
-        case "ico":
-            return 2
-        case "svg":
-            return 3
-        default:
-            return 4
-        }
-    }
-}
-
-private struct FaviconCacheEntry {
-    let snapshot: FaviconSnapshot
-    let image: NSImage?
-}
-
-private struct FaviconSnapshot: Equatable {
-    let files: [FaviconFileSignature]
-}
-
-private struct FaviconFileSignature: Equatable {
-    let url: URL
-    let modificationDate: Date?
-    let fileSize: UInt64?
-    let fileNumber: UInt64?
 }
 
 private extension ProjectKind {
@@ -1107,7 +1007,6 @@ private extension ProjectKind {
 
 struct ExternalPortRowView: View {
     let port: DiscoveredPort
-    let isPendingKill: Bool
     let onOpen: () -> Void
     let onCopy: () -> Void
     let onPin: () -> Void
@@ -1149,7 +1048,7 @@ struct ExternalPortRowView: View {
             IconActionButton(systemName: port.pinnedName == nil ? "pin" : "pin.fill", help: "Pin Port", action: onPin)
             IconActionButton(systemName: "eye.slash", help: "Ignore Port", action: onIgnore)
             IconActionButton(
-                systemName: isPendingKill ? "exclamationmark.triangle.fill" : "xmark",
+                systemName: "xmark",
                 help: killHelp,
                 tint: port.safety == .protected ? .orange : .red,
                 action: onKill
@@ -1160,7 +1059,6 @@ struct ExternalPortRowView: View {
 
     private var killHelp: String {
         if port.isManaged { return "Stop Project" }
-        if isPendingKill { return "Confirm Kill" }
         return port.safety.displayName
     }
 }
@@ -1168,7 +1066,6 @@ struct ExternalPortRowView: View {
 struct ExternalPortGroupView: View {
     let group: DiscoveredPortGroup
     let isExpanded: Bool
-    let pendingKillPortID: String?
     let onToggle: () -> Void
     let onOpen: (DiscoveredPort) -> Void
     let onCopy: (DiscoveredPort) -> Void
@@ -1245,8 +1142,8 @@ struct ExternalPortGroupView: View {
                     onIgnore(group.primaryPort)
                 }
                 IconActionButton(
-                    systemName: pendingKillPortID == group.primaryPort.id ? "exclamationmark.triangle.fill" : "xmark",
-                    help: pendingKillPortID == group.primaryPort.id ? "Confirm Kill" : group.primaryPort.safety.displayName,
+                    systemName: "xmark",
+                    help: group.primaryPort.safety.displayName,
                     tint: group.primaryPort.safety == .protected ? .orange : .red
                 ) {
                     onKill(group.primaryPort)
@@ -1260,8 +1157,7 @@ struct ExternalPortGroupView: View {
                         Divider().opacity(0.25)
 
                         ExternalPortRowView(
-                            port: port,
-                            isPendingKill: pendingKillPortID == port.id
+                            port: port
                         ) {
                             onOpen(port)
                         } onCopy: {
@@ -1286,7 +1182,7 @@ struct LogPreviewCardView: View {
     let project: LocalProject
     let logs: [String]
     let onClose: () -> Void
-    let onClear: () -> Void
+    let onClear: (Bool) -> Void
     let onCopy: () -> Void
     @State private var searchText = ""
 
@@ -1304,15 +1200,20 @@ struct LogPreviewCardView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Copy Logs")
+                .help("Copy logs with common secrets masked. Review before sharing.")
 
-                Button(action: onClear) {
+                Menu {
+                    Button("Clear Current Log", role: .destructive) { onClear(false) }
+                    Button("Clear Current and Archived Logs", role: .destructive) { onClear(true) }
+                } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-                .help("Clear Logs")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Clear logs")
 
                 Button(action: onClose) {
                     Image(systemName: "xmark.circle.fill")

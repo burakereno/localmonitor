@@ -22,7 +22,7 @@ struct StatusPanelView: View {
     @AppStorage(AppPreference.refreshIntervalKey) private var refreshInterval = 15.0
     @AppStorage(AppPreference.showDockIconKey) private var showDockIcon = false
     @AppStorage(AppPreference.showDockValuesKey) private var showDockValues = false
-    @AppStorage(AppPreference.safeKillKey) private var safeKill = true
+    @AppStorage(AppPreference.externalIconsKey) private var externalIcons = false
     @AppStorage(AppPreference.notificationsKey) private var notifications = true
     @AppStorage(AppPreference.projectCPUAlertsKey) private var projectCPUAlerts = false
     @AppStorage(AppPreference.projectMemoryAlertsKey) private var projectMemoryAlerts = false
@@ -32,6 +32,7 @@ struct StatusPanelView: View {
     @State private var expandedPortGroupIDs: Set<String> = []
     @State private var showSystemPorts = false
     @State private var showFooterUpToDate = false
+    @State private var refreshingManually = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -96,6 +97,10 @@ struct StatusPanelView: View {
                 NotificationService.shared.prepare()
             }
         }
+        .onChange(of: externalIcons) { _, _ in
+            model.iconCache.refreshSiteFavicons(for: [])
+            Task { await model.refresh() }
+        }
         .onChange(of: healthChecks) { _, enabled in
             Task { await model.updateHealthChecks(enabled: enabled) }
         }
@@ -108,11 +113,16 @@ struct StatusPanelView: View {
     }
 
     private var dashboard: some View {
-        VStack(spacing: 0) {
+        let ordered = model.quickLaunchProjects
+        let online = ordered.filter { model.isProjectOnlineForGrouping($0) }
+        let onlineIDs = Set(online.map(\.id))
+        let offline = ordered.filter { !onlineIDs.contains($0.id) }
+        let states = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, model.runtimeState(for: $0)) })
+        return VStack(spacing: 0) {
             SummaryCardView(
-                projects: model.quickLaunchProjects,
-                onlineProjectIDs: Set(onlineProjectIDs),
-                runtimeStates: model.runtimeStates,
+                projects: ordered,
+                onlineProjectIDs: onlineIDs,
+                runtimeStates: states,
                 operationStates: model.cleanRestartStates,
                 error: model.lastError
             ) { project in
@@ -134,19 +144,20 @@ struct StatusPanelView: View {
                     activePanel = .projects
                 }
             }
+            .equatable()
             .padding(.horizontal, 12)
             .padding(.top, 10)
             .padding(.bottom, 12)
 
             ScrollView {
-                content
+                content(online: online, offline: offline)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 12)
             }
         }
     }
 
-    private var content: some View {
+    private func content(online: [LocalProject], offline: [LocalProject]) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             if model.projects.isEmpty {
                 EmptyStatusView(
@@ -157,7 +168,7 @@ struct StatusPanelView: View {
                     onAddProject()
                 }
             } else {
-                projectList
+                projectList(onlineProjects: online, offlineProjects: offline)
             }
 
             if !model.groups.isEmpty {
@@ -171,8 +182,8 @@ struct StatusPanelView: View {
                     logs: model.logs(for: selected)
                 ) {
                     model.selectedLogProjectID = nil
-                } onClear: {
-                    model.clearLogs(for: selected)
+                } onClear: { includingArchive in
+                    model.clearLogs(for: selected, includingArchive: includingArchive)
                 } onCopy: {
                     model.copyLogs(for: selected)
                 }
@@ -185,8 +196,8 @@ struct StatusPanelView: View {
         }
     }
 
-    private var projectList: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func projectList(onlineProjects: [LocalProject], offlineProjects: [LocalProject]) -> some View {
+        LazyVStack(alignment: .leading, spacing: 10) {
             sectionHeader(title: "PROJECTS", trailing: "\(model.projects.count)")
 
             if !onlineProjects.isEmpty {
@@ -200,8 +211,8 @@ struct StatusPanelView: View {
                 projectCards(for: offlineProjects)
             }
         }
-        .animation(.snappy(duration: 0.24), value: onlineProjectIDs)
-        .animation(.snappy(duration: 0.24), value: offlineProjectIDs)
+        .animation(.snappy(duration: 0.24), value: onlineProjects.map(\.id))
+        .animation(.snappy(duration: 0.24), value: offlineProjects.map(\.id))
     }
 
     @ViewBuilder
@@ -215,6 +226,7 @@ struct StatusPanelView: View {
                 conflict: model.conflictOwner(for: project),
                 cleanRestartState: model.cleanRestartStates[project.id],
                 cacheState: model.cacheStates[project.id],
+                sharesNetwork: model.portIndex.networkProjects.contains(project.id),
                 resourceState: model.resourceStates[project.id],
                 isInstalling: model.isInstallingDependencies(for: project),
                 nodeInstallation: model.nodeInstallationStates[project.id],
@@ -227,8 +239,8 @@ struct StatusPanelView: View {
                 model.stopProject(project)
             } onRestart: {
                 Task { await model.restartProject(project) }
-            } onCleanRestart: {
-                Task { await model.cleanRestartProject(project) }
+            } onCleanRestart: { includeOutput in
+                Task { await model.cleanRestartProject(project, includingBuildOutput: includeOutput) }
             } onOpen: {
                 model.openObservedPort(project)
             } onOpenHostname: { hostname in
@@ -244,6 +256,7 @@ struct StatusPanelView: View {
             } onCancelNodeInstallation: {
                 model.cancelNodeInstallation(for: project)
             }
+            .equatable()
             .transition(.opacity.combined(with: .scale(scale: 0.985)))
         }
     }
@@ -266,15 +279,17 @@ struct StatusPanelView: View {
     }
 
     private var externalPortsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let ports = model.primaryVisiblePorts
+        let groups = LocalMonitorModel.groupPorts(ports)
+        return VStack(alignment: .leading, spacing: 6) {
             sectionHeader(
                 title: "DISCOVERED PORTS",
-                trailing: model.visiblePortGroups.count == model.primaryVisiblePorts.count
-                    ? "\(model.primaryVisiblePorts.count)"
-                    : "\(model.visiblePortGroups.count)/\(model.primaryVisiblePorts.count)"
+                trailing: groups.count == ports.count
+                    ? "\(ports.count)"
+                    : "\(groups.count)/\(ports.count)"
             )
 
-            if model.visiblePortGroups.isEmpty {
+            if groups.isEmpty {
                 Text("No listening local ports found.")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
@@ -283,11 +298,10 @@ struct StatusPanelView: View {
                     .localCardBackground()
             } else {
                 VStack(spacing: 0) {
-                    ForEach(model.visiblePortGroups) { group in
+                    ForEach(groups) { group in
                         ExternalPortGroupView(
                             group: group,
-                            isExpanded: expandedPortGroupIDs.contains(group.id),
-                            pendingKillPortID: model.pendingKillPortID
+                            isExpanded: expandedPortGroupIDs.contains(group.id)
                         ) {
                             togglePortGroup(group.id)
                         } onOpen: { port in
@@ -306,7 +320,7 @@ struct StatusPanelView: View {
                             Task { await model.requestKillPort(port) }
                         }
 
-                        if group.id != model.visiblePortGroups.last?.id {
+                        if group.id != groups.last?.id {
                             Divider().opacity(0.35)
                         }
                     }
@@ -320,11 +334,13 @@ struct StatusPanelView: View {
 
     @ViewBuilder
     private var systemPortsSection: some View {
-        if !model.systemPortGroups.isEmpty {
+        let ports = model.systemVisiblePorts
+        let groups = LocalMonitorModel.groupPorts(ports)
+        if !groups.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 collapsibleSectionHeader(
                     title: "SYSTEM / EMULATOR PORTS",
-                    trailing: "\(model.systemPortGroups.count)/\(model.systemVisiblePorts.count)",
+                    trailing: "\(groups.count)/\(ports.count)",
                     isExpanded: showSystemPorts
                 ) {
                     withAnimation(.snappy(duration: 0.18)) {
@@ -334,11 +350,10 @@ struct StatusPanelView: View {
 
                 if showSystemPorts {
                     VStack(spacing: 0) {
-                        ForEach(model.systemPortGroups) { group in
+                        ForEach(groups) { group in
                             ExternalPortGroupView(
                                 group: group,
-                                isExpanded: expandedPortGroupIDs.contains(group.id),
-                                pendingKillPortID: model.pendingKillPortID
+                                isExpanded: expandedPortGroupIDs.contains(group.id)
                             ) {
                                 togglePortGroup(group.id)
                             } onOpen: { port in
@@ -357,7 +372,7 @@ struct StatusPanelView: View {
                                 Task { await model.requestKillPort(port) }
                             }
 
-                            if group.id != model.systemPortGroups.last?.id {
+                            if group.id != groups.last?.id {
                                 Divider().opacity(0.35)
                             }
                         }
@@ -512,10 +527,10 @@ struct StatusPanelView: View {
                 Divider().opacity(0.35).padding(.vertical, 5)
 
                 SettingsToggleRowView(
-                    icon: "shield",
-                    title: "Safe Kill",
-                    subtitle: "Confirm protected or system-like processes",
-                    isOn: $safeKill
+                    icon: "network",
+                    title: "External Site Icons",
+                    subtitle: "Allow icons from other sites when no local icon works",
+                    isOn: $externalIcons
                 )
             }
 
@@ -588,12 +603,9 @@ struct StatusPanelView: View {
                                 get: { project.openAfterStart },
                                 set: { model.updateOpenAfterStart(for: project, enabled: $0) }
                             ),
-                            launchSettings: ProjectLaunchSettingsView(
-                                project: project,
-                                onCommand: { model.updateCommandTemplate(for: project, command: $0) },
-                                onHostname: { model.updateHostname(for: project, hostname: $0) },
-                                onHealthPath: { model.updateHealthPath(for: project, healthPath: $0) }
-                            ),
+                            launchSettings: ProjectLaunchSettingsView(project: project) { command, hostname, path in
+                                model.saveLaunchSettings(for: project, command: command, hostname: hostname, healthPath: path)
+                            },
                             reliabilitySettings: ProjectReliabilitySettingsView(
                                 project: project, projects: model.projects,
                                 onSave: { model.updateReliability(for: project, settings: $0) },
@@ -715,10 +727,15 @@ struct StatusPanelView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             Button {
-                Task { await model.refresh() }
+                guard !refreshingManually else { return }
+                refreshingManually = true
+                Task {
+                    defer { refreshingManually = false }
+                    await model.refresh()
+                }
             } label: {
                 HStack(spacing: 6) {
-                    if model.isRefreshing {
+                    if refreshingManually {
                         ProgressView()
                             .controlSize(.small)
                             .frame(width: 14, height: 14)
@@ -729,14 +746,14 @@ struct StatusPanelView: View {
                             .frame(width: 14, height: 14)
                     }
 
-                    Text(model.isRefreshing ? "Refreshing" : "Refresh")
+                    Text(refreshingManually ? "Refreshing" : "Refresh")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
             }
             .buttonStyle(.plain)
-            .disabled(model.isRefreshing)
-            .help(model.isRefreshing ? "Refreshing" : "Refresh")
+            .disabled(refreshingManually)
+            .help(refreshingManually ? "Refreshing" : "Refresh")
 
             Spacer()
 
@@ -836,33 +853,8 @@ struct StatusPanelView: View {
         return model.projects.first { $0.id == id }
     }
 
-    private var lastUpdatedText: String {
-        guard let date = model.lastUpdated else { return "Waiting" }
-        return date.formatted(date: .omitted, time: .shortened)
-    }
-
     private var sortedProjects: [LocalProject] {
         model.quickLaunchProjects
-    }
-
-    private var onlineProjects: [LocalProject] {
-        sortedProjects.filter(isProjectOnline)
-    }
-
-    private var offlineProjects: [LocalProject] {
-        sortedProjects.filter { !isProjectOnline($0) }
-    }
-
-    private func isProjectOnline(_ project: LocalProject) -> Bool {
-        model.isProjectOnlineForGrouping(project)
-    }
-
-    private var onlineProjectIDs: [UUID] {
-        onlineProjects.map(\.id)
-    }
-
-    private var offlineProjectIDs: [UUID] {
-        offlineProjects.map(\.id)
     }
 
     private var appVersion: String {
@@ -938,8 +930,8 @@ struct StatusPanelView: View {
     }
 
     private func binding<Value>(
-        get: @escaping () -> Value,
-        set: @escaping (Value) -> Void
+        get: @escaping @MainActor @Sendable () -> Value,
+        set: @escaping @MainActor @Sendable (Value) -> Void
     ) -> Binding<Value> {
         Binding(get: get, set: set)
     }
@@ -1117,7 +1109,7 @@ private struct FixedAnchorRowLayout: Layout {
     }
 }
 
-private struct SummaryCardView: View {
+private struct SummaryCardView: View, Equatable {
     let projects: [LocalProject]
     let onlineProjectIDs: Set<UUID>
     let runtimeStates: [UUID: ProjectRuntimeState]
@@ -1131,6 +1123,12 @@ private struct SummaryCardView: View {
     let onSetPinned: (LocalProject, Bool) -> Void
     let onMoveProject: (UUID, UUID) -> Bool
     let onShowProjects: () -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.projects == rhs.projects && lhs.onlineProjectIDs == rhs.onlineProjectIDs
+            && lhs.runtimeStates == rhs.runtimeStates && lhs.operationStates == rhs.operationStates
+            && lhs.error == rhs.error
+    }
 
     private let maximumVisibleItems = 20
     private let projectsPerRow = 10

@@ -11,17 +11,30 @@ enum PortScannerError: LocalizedError {
     }
 }
 
-protocol PortScanning {
+protocol PortScanning: Sendable {
+    func listeners(on port: Int) async throws -> [DiscoveredPort]
     func scan(pids: Set<Int32>?, requireComplete: Bool) async throws -> [DiscoveredPort]
 }
 
 extension PortScanning {
+    func listeners(on port: Int) async throws -> [DiscoveredPort] {
+        try await scan(pids: nil, requireComplete: true).filter { $0.port == port }
+    }
+
     func scan() async throws -> [DiscoveredPort] { try await scan(pids: nil, requireComplete: false) }
 }
 
 struct PortScanner: PortScanning {
     func scan(pids: Set<Int32>? = nil, requireComplete: Bool = false) async throws -> [DiscoveredPort] {
-        var arguments = ["-nP", "-iTCP", "-sTCP:LISTEN"]
+        try await scan(pids: pids, port: nil, requireComplete: requireComplete)
+    }
+
+    func listeners(on port: Int) async throws -> [DiscoveredPort] {
+        try await scan(pids: nil, port: port, requireComplete: true)
+    }
+
+    private func scan(pids: Set<Int32>?, port: Int?, requireComplete: Bool) async throws -> [DiscoveredPort] {
+        var arguments = ["-nP", port.map { "-iTCP:\($0)" } ?? "-iTCP", "-sTCP:LISTEN"]
         if let pids {
             guard !pids.isEmpty else { return [] }
             arguments += ["-a", "-p", pids.map(String.init).joined(separator: ",")]
@@ -160,13 +173,16 @@ struct PortScanner: PortScanning {
     }
 
     private static func deduplicate(_ ports: [DiscoveredPort]) -> [DiscoveredPort] {
-        var seen = Set<String>()
+        var indices: [String: Int] = [:]
         var unique: [DiscoveredPort] = []
 
         for port in ports {
             let key = "\(port.pid)-\(port.port)"
-            guard !seen.contains(key) else { continue }
-            seen.insert(key)
+            if let index = indices[key] {
+                if port.listensOnAllInterfaces { unique[index] = port }
+                continue
+            }
+            indices[key] = unique.count
             unique.append(port)
         }
 

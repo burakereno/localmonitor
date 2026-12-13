@@ -10,19 +10,20 @@ struct ProjectOfflineFaviconTests {
         ("src/layouts/Layout.astro", "/images/macvm-icon.png"),
         ("index.html", "/assets/brand.png")
     ])
-    func findsDeclaredNestedIconsWithoutStartingTheSite(layout: String, icon: String) throws {
+    func findsDeclaredNestedIconsWithoutStartingTheSite(layout: String, icon: String) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         try fixture.write(#"<link rel="icon" href="\#(icon)">"#, to: layout)
         try fixture.write(png(), to: "public" + icon)
 
         let cache = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await cache.refreshFavicons(for: [fixture.project])
 
         #expect(cache.favicon(for: fixture.project)?.size == NSSize(width: 16, height: 16))
     }
 
     @Test
-    func prefersTheDeclaredIconOverAConventionalPlaceholder() throws {
+    func prefersTheDeclaredIconOverAConventionalPlaceholder() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         try fixture.write(#"<link rel="icon" href="brand.png"><base href="/images/">"#,
@@ -31,6 +32,7 @@ struct ProjectOfflineFaviconTests {
         try fixture.write(png(size: 32), to: "public/favicon.png")
 
         let cache = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await cache.refreshFavicons(for: [fixture.project])
 
         #expect(cache.favicon(for: fixture.project)?.size.width == 16)
     }
@@ -62,7 +64,7 @@ struct ProjectOfflineFaviconTests {
     }
 
     @Test
-    func refreshesWhenTheDeclarationOrTheIconFileChangesOffline() throws {
+    func refreshesWhenTheDeclarationOrTheIconFileChangesOffline() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let layout = "src/layouts/Layout.astro"
@@ -70,14 +72,15 @@ struct ProjectOfflineFaviconTests {
         try fixture.write(png(), to: "public/images/first.png")
         try fixture.write(png(size: 24), to: "public/images/second.png")
         let cache = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await cache.refreshFavicons(for: [fixture.project])
         #expect(cache.favicon(for: fixture.project)?.size.width == 16)
 
         try fixture.write(#"<link rel="icon" href="/images/second.png">"#, to: layout)
-        cache.refreshFavicons(for: [fixture.project])
+        await cache.refreshFavicons(for: [fixture.project])
         #expect(cache.favicon(for: fixture.project)?.size.width == 24)
 
         try fixture.write(png(size: 32), to: "public/images/second.png")
-        cache.refreshFavicons(for: [fixture.project])
+        await cache.refreshFavicons(for: [fixture.project])
         #expect(cache.favicon(for: fixture.project)?.size.width == 32)
     }
 
@@ -95,6 +98,7 @@ struct ProjectOfflineFaviconTests {
             requests += 1
             throw URLError(.cannotConnectToHost)
         }, storageDirectoryURL: fixture.cacheURL)
+        await restarted.refreshFavicons(for: [fixture.project])
         #expect(restarted.favicon(for: fixture.project)?.size.width == 16)
         #expect(requests == 0, "Reading an offline icon must not require a server request.")
 
@@ -116,12 +120,13 @@ struct ProjectOfflineFaviconTests {
         try fixture.write(png(size: 32), to: "public/favicon.png")
 
         let restarted = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await restarted.refreshFavicons(for: [fixture.project])
 
         #expect(restarted.favicon(for: fixture.project)?.size.width == 32)
     }
 
     @Test
-    func ignoresCorruptDiskEntries() throws {
+    func ignoresCorruptDiskEntries() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let store = ProjectFaviconStore(directoryURL: fixture.cacheURL)
@@ -129,7 +134,9 @@ struct ProjectOfflineFaviconTests {
         let files = try FileManager.default.contentsOfDirectory(at: fixture.cacheURL, includingPropertiesForKeys: nil)
         try Data("invalid image".utf8).write(to: #require(files.first), options: .atomic)
 
-        #expect(ProjectIconCache(storageDirectoryURL: fixture.cacheURL).favicon(for: fixture.project) == nil)
+        let corrupt = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await corrupt.refreshFavicons(for: [fixture.project])
+        #expect(corrupt.favicon(for: fixture.project) == nil)
     }
 
     @Test(.tags(.networking))
@@ -140,12 +147,16 @@ struct ProjectOfflineFaviconTests {
                                      storageDirectoryURL: fixture.cacheURL)
         for task in cache.refreshSiteFavicons(for: [fixture.project]) { await task.value }
         cache.refreshSiteFavicons(for: [])
-        cache.refreshFavicons(for: [fixture.project])
-        #expect(ProjectIconCache(storageDirectoryURL: fixture.cacheURL).favicon(for: fixture.project) != nil)
+        await cache.refreshFavicons(for: [fixture.project])
+        let retained = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await retained.refreshFavicons(for: [fixture.project])
+        #expect(retained.favicon(for: fixture.project) != nil)
 
-        cache.refreshFavicons(for: [])
+        await cache.refreshFavicons(for: [])
 
-        #expect(ProjectIconCache(storageDirectoryURL: fixture.cacheURL).favicon(for: fixture.project) == nil)
+        let removed = ProjectIconCache(storageDirectoryURL: fixture.cacheURL)
+        await removed.refreshFavicons(for: [fixture.project])
+        #expect(removed.favicon(for: fixture.project) == nil)
     }
 
     @Test(.tags(.networking))

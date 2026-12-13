@@ -15,6 +15,393 @@ final class ProjectReviewRegressionTests: XCTestCase {
                      port: port, commandTemplate: "npm run dev", openAfterStart: false)
     }
 
+    @MainActor
+    func testAstroCachePreservesBuildOutput() async throws {
+        let folder = try temporaryFolder()
+        var site = project(at: folder, port: 5173)
+        site.kind = .astro
+        let output = folder.appendingPathComponent("dist/index.html")
+        for path in ["dist", ".astro"] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        try Data([7]).write(to: output)
+        let model = try model(with: [site], in: folder, scanner: EmptyScan())
+        await model.cleanRestartProject(site)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent(".astro").path))
+        XCTAssertEqual(try Data(contentsOf: output), Data([7]))
+        await model.cleanRestartProject(site, includingBuildOutput: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
+    @MainActor
+    func testSteadyListenerDoesNotRepublishItsHeartbeat() async throws {
+        let folder = try temporaryFolder()
+        let site = project(at: folder, port: 3900)
+        let owner = DiscoveredPort(port: 3900, pid: 987654, command: "node", user: "test", endpoint: "*:3900",
+                                   workingDirectory: folder.path, startedAt: Date().addingTimeInterval(-300),
+                                   isIgnored: false, isManaged: false)
+        let model = try model(with: [site], in: folder, scanner: FixedScan(ports: [owner]))
+        defer { model.stop() }
+        model.defaults.set(true, forKey: AppPreference.scanExternalPortsKey)
+        await model.refresh()
+        let seen = try XCTUnwrap(model.runtimeState(for: site).lastSeenRunningAt)
+        var changes = 0
+        let sub = model.objectWillChange.sink { changes += 1 }
+        defer { sub.cancel() }
+        for i in 1...5 { model.reconcileRunningStates(now: seen.addingTimeInterval(Double(i) * 10)) }
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(model.runtimeState(for: site).status, .running)
+        XCTAssertEqual(model.runtimeState(for: site).startedAt, owner.startedAt)
+        model.defaults.set(false, forKey: AppPreference.scanExternalPortsKey)
+        await model.refresh()
+        model.reconcileRunningStates(now: seen.addingTimeInterval(160))
+        XCTAssertEqual(model.runtimeState(for: site).startedAt, owner.startedAt)
+        model.reconcileRunningStates(now: seen.addingTimeInterval(171))
+        XCTAssertNil(model.runtimeState(for: site).startedAt)
+    }
+
+    @MainActor
+    func testSharedCacheHasOneMeasurementAndCleaningUpdatesBothProfiles() async throws {
+        let folder = try temporaryFolder()
+        var first = project(at: folder, port: 3900)
+        var second = project(at: folder, port: 3901)
+        first.kind = .nextjs
+        second.kind = .nextjs
+        let cache = folder.appendingPathComponent(".next")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: false)
+        try Data(repeating: 1, count: 65_536).write(to: cache.appendingPathComponent("entry"))
+        let model = try model(with: [first, second], in: folder, scanner: EmptyScan())
+        defer { model.stop() }
+        await model.refresh()
+        for _ in 0..<100 where model.cacheStates[second.id] == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let initial = try XCTUnwrap(model.cacheStates[first.id])
+        XCTAssertGreaterThan(initial.bytes, 0)
+        XCTAssertEqual(model.cacheStates[second.id], initial)
+        await model.cleanRestartProject(first)
+        XCTAssertEqual(model.cacheStates[first.id]?.bytes, 0)
+        XCTAssertEqual(model.cacheStates[second.id]?.bytes, 0)
+    }
+
+    @MainActor
+    func testCancelledRestartClearsProgressWhileCheckingForListeners() async throws {
+        let folder = try temporaryFolder()
+        let item = project(at: folder, port: 3911)
+        let started = expectation(description: "restart checks listeners")
+        let scanner = PausedPortScanner(started: [started])
+        let model = try model(with: [item], in: folder, scanner: scanner)
+        defer { model.stop() }
+        let restart = Task { await model.restartProject(item) }
+        await fulfillment(of: [started], timeout: 3)
+        restart.cancel()
+        await scanner.complete()
+        await restart.value
+        XCTAssertNil(model.cleanRestartStates[item.id])
+        XCTAssertNil(model.maintenanceRequests[item.id])
+        XCTAssertFalse(model.processManager.isRunning(projectId: item.id))
+    }
+
+    @MainActor
+    func testStalePortConflictClearsOnNextSuccessfulScan() async throws {
+        let folder = try temporaryFolder()
+        let item = project(at: folder, port: 3912)
+        let model = try model(with: [item], in: folder, scanner: EmptyScan())
+        defer { model.stop() }
+        model.setState(for: item.id, status: .portBusy, pid: 100, message: "Port busy")
+        XCTAssertNil(model.runtimeState(for: item).pid)
+        await model.refresh()
+        XCTAssertEqual(model.runtimeState(for: item).status, .stopped)
+        XCTAssertNil(model.runtimeState(for: item).pid)
+    }
+
+    @MainActor
+    func testFailureDuringRestartReportsThePostLaunchScanError() async throws {
+        let folder = try temporaryFolder()
+        var site = project(at: folder, port: 3990)
+        site.kind = .supabase
+        site.commandTemplate = "exec /bin/sleep 20"
+        let model = try model(with: [site], in: folder, scanner: FailureAfterMaintenanceCheck())
+        defer { model.stopAllProjects() }
+        await model.restartProject(site)
+        XCTAssertTrue(model.processManager.isRunning(projectId: site.id))
+        XCTAssertEqual(model.cleanRestartStates[site.id]?.phase, .failed)
+        XCTAssertTrue(model.cleanRestartStates[site.id]?.message.contains("scan failed") == true)
+    }
+
+    @MainActor
+    func testPortIndexTracksTheCurrentListenersAndStopsReportingRemovedOwners() async throws {
+        let folder = try temporaryFolder()
+        let item = project(at: folder, port: 3991)
+        let owner = DiscoveredPort(port: 3991, pid: 987655, command: "node", user: "test", endpoint: "*:3991",
+                                   workingDirectory: folder.path, isIgnored: false, isManaged: false)
+        let model = try model(with: [item], in: folder, scanner: FixedScan(ports: [owner]))
+        defer { model.stop() }
+        model.defaults.set(true, forKey: AppPreference.scanExternalPortsKey)
+        await model.refresh()
+        XCTAssertEqual(model.matchingProjectPortOwner(for: item)?.pid, owner.pid)
+        XCTAssertTrue(model.portIndex.networkProjects.contains(item.id))
+        XCTAssertEqual(model.portIndex.externalCount, model.externalPorts.count)
+        model.removeProject(item)
+        XCTAssertNil(model.matchingProjectPortOwner(for: item))
+        XCTAssertFalse(model.portIndex.networkProjects.contains(item.id))
+        XCTAssertEqual(model.conflictOwner(for: item)?.pid, owner.pid)
+    }
+
+    func testHealthURLPreservesEscapes() throws {
+        var site = project(at: try temporaryFolder(), port: 3100)
+        site.healthPath = "/health%2Fready?key=a%26b%3Dc%2Bd"
+        XCTAssertEqual(site.healthURL?.absoluteString, "http://localhost:3100" + site.healthPath)
+    }
+
+    @MainActor
+    func testQueuedGroupReadsTheLatestCommandAndMembership() async throws {
+        let folder = try temporaryFolder()
+        var first = project(at: folder, port: 3111)
+        var second = project(at: folder, port: 3112)
+        var removed = project(at: folder, port: 3113)
+        first.kind = .supabase
+        first.commandTemplate = "/bin/sleep 8"
+        second.kind = .supabase
+        second.commandTemplate = "echo OLD > marker"
+        removed.kind = .supabase
+        removed.commandTemplate = "touch unwanted"
+        let model = try model(with: [first, second, removed], in: folder, scanner: EmptyScan())
+        defer { model.stopAllProjects() }
+        model.addWorkspaceGroup()
+        let group = try XCTUnwrap(model.groups.first)
+        for item in [first, second, removed] { model.toggleProject(item, in: group, enabled: true) }
+        let current = try XCTUnwrap(model.groups.first)
+        let start = Task { await model.startGroup(current) }
+        for _ in 0..<100 where model.runtimeState(for: first).status != .starting {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        model.updateCommandTemplate(for: second, command: "echo NEW > marker")
+        model.toggleProject(removed, in: group, enabled: false)
+        await start.value
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("marker"), encoding: .utf8), "NEW\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("unwanted").path))
+    }
+
+    func testRequiredKeysHavePriorityAndDependencyLimitCountsVisitedProjects() async throws {
+        let folder = try temporaryFolder()
+        var web = project(at: folder, port: 4200)
+        web.reliability.requiredEnvironmentKeys = ["PORT"]
+        let examples = (0..<256).map { "A\($0)=" }.joined(separator: "\n")
+        try examples.write(to: folder.appendingPathComponent(".env.example"), atomically: true, encoding: .utf8)
+        let presence = try await ProjectEnvironmentChecker().shellPresence(for: web)
+        XCTAssertEqual(presence["PORT"], true)
+        let library = (0..<129).map { project(at: folder, port: 4300 + $0) }
+        web.reliability.dependencyProjectIDs = [library[0].id]
+        XCTAssertEqual(try ProjectDependencyGraph.order(for: web, projects: library + [web]).map(\.id), [library[0].id, web.id])
+    }
+
+    @MainActor
+    func testRestoredExitIsReportedOnceWithoutInventingAnExitCode() async throws {
+        let folder = try temporaryFolder()
+        var item = project(at: folder, port: 3888)
+        item.kind = .supabase
+        item.autoRestart = true
+        item.commandTemplate = "/bin/sleep 0.8 && exit 3"
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProjectStore(storageDirectoryURL: folder)
+        store.save(.init(projects: [item]))
+        let logs = folder.appendingPathComponent("logs")
+        var old: ProjectProcessManager? = ProjectProcessManager(userDefaults: defaults, storageDirectoryURL: logs)
+        try await old?.start(project: item)
+        old = nil
+        let manager = ProjectProcessManager(userDefaults: defaults, storageDirectoryURL: logs)
+        let model = LocalMonitorModel(store: store, portScanner: EmptyScan(), healthChecksEnabled: false,
+                                      notificationService: NotificationService(isEnabled: { false }),
+                                      processManager: manager, userDefaults: defaults)
+        defer { model.stopAllProjects() }
+        XCTAssertTrue(manager.isRunning(projectId: item.id))
+        try await Task.sleep(for: .seconds(1.2))
+        await model.refresh()
+        await model.refresh()
+        XCTAssertEqual(model.runtimeState(for: item).status, .crashed)
+        XCTAssertEqual(model.failureHistory[item.id]?.count, 1)
+        XCTAssertNil(model.failureHistory[item.id]?.last?.exitCode)
+        XCTAssertNotNil(model.automaticRestartTasks[item.id])
+    }
+
+    func testDiagnosisStartsAtLatestLaunchMarker() {
+        let logs = ["EADDRINUSE", "[Local Monitor] Starting app on localhost:3000"]
+        XCTAssertEqual(ProjectFailureDiagnosis.classify(logs: logs + ["Cannot find module"], exitCode: 1).kind, .dependencies)
+        XCTAssertEqual(ProjectFailureDiagnosis.classify(logs: logs, exitCode: 1).kind, .unknown)
+    }
+
+    @MainActor
+    func testLogPermissionsRotationDuringScanFailureAndClear() async throws {
+        let folder = try temporaryFolder()
+        var item = project(at: folder, port: 5678)
+        item.kind = .supabase
+        let writer = "import sys; [sys.stdout.write('A' * 65535 + '\\n') for _ in range(176)]"
+        item.commandTemplate = "/usr/bin/python3 -c \(ProjectNodeRuntime.quote(writer))"
+        let model = try model(with: [item], in: folder, scanner: FailedPortScan())
+        let manager = model.processManager
+        try await manager.start(project: item)
+        let log = manager.logURL(for: item.id)
+        let archive = log.deletingPathExtension().appendingPathExtension("previous.log")
+        func mode(_ url: URL) throws -> Int? {
+            try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+        }
+        XCTAssertEqual(try mode(log), 0o600)
+        XCTAssertEqual(try mode(log.deletingLastPathComponent()), 0o700)
+        for _ in 0..<100 where manager.isRunning(projectId: item.id) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let before = try Data(contentsOf: log)
+        XCTAssertGreaterThanOrEqual(before.count, 176 * 65_536)
+        await model.refresh()
+        XCTAssertEqual(try mode(archive), 0o600)
+        let archived = try Data(contentsOf: archive)
+        XCTAssertEqual(archived, before)
+        XCTAssertEqual(archived.split(separator: 10).filter { $0.count == 65_535 }.count, 176)
+        XCTAssertEqual(try Data(contentsOf: log).count, 0)
+        manager.appendLog(projectId: item.id, text: "another line")
+        model.clearLogs(for: item, includingArchive: false)
+        XCTAssertEqual(try Data(contentsOf: archive), archived)
+        model.clearLogs(for: item)
+        XCTAssertTrue(try Data(contentsOf: log).isEmpty)
+        XCTAssertTrue(try Data(contentsOf: archive).isEmpty)
+    }
+
+    func testLogCopyMasksCommonSecrets() {
+        let logs = "Authorization: Bearer hide1\nDATABASE_URL=postgres://user:hide2@localhost/app\nAPI_KEY=hide3\nok"
+        let copy = LogRedaction.redact(logs)
+        XCTAssertFalse(copy.contains("hide"))
+        XCTAssertTrue(copy.contains("localhost/app"))
+        XCTAssertTrue(copy.hasSuffix("ok"))
+    }
+
+    func testAlertStreakDoesNotCrossSessionsGapsOrRapidRefreshes() {
+        var state = ProjectResourceState()
+        let start = Date()
+        func record(_ second: TimeInterval) {
+            _ = state.record(.init(date: start.addingTimeInterval(second), cpuPercent: 400,
+                                   memoryBytes: 1024, processCount: 1), settings: .init())
+        }
+        state.beginSession([9: start])
+        record(0)
+        record(15)
+        state.beginSession([:])
+        state.beginSession([9: start.addingTimeInterval(25)])
+        record(30)
+        record(31)
+        record(32)
+        XCTAssertNil(state.warning)
+        record(45)
+        record(3600)
+        XCTAssertNil(state.warning)
+        record(3615)
+        record(3630)
+        XCTAssertNotNil(state.warning)
+        XCTAssertEqual(state.samples.count, 7)
+    }
+
+    @MainActor
+    func testCrashRecoveryOnDifferentPortAndRemovalNeverStopsExternalOwner() async throws {
+        let folder = try temporaryFolder()
+        let item = project(at: folder, port: 3200)
+        let listener = DiscoveredPort(port: 3201, pid: 4321, command: "node", user: "test", endpoint: "*:3201",
+                                      workingDirectory: folder.path, isIgnored: false, isManaged: false)
+        let model = try model(with: [item], in: folder, scanner: FixedScan(ports: [listener]))
+        model.defaults.set(true, forKey: AppPreference.scanExternalPortsKey)
+        model.setState(for: item.id, status: .crashed, message: "Previous crash")
+        await model.refresh()
+        XCTAssertEqual(model.runtimeState(for: item).status, .portMismatch)
+        XCTAssertEqual(model.runtimeState(for: item).lastFailure, "Previous crash")
+        model.confirmExternalStop = { _ in XCTFail("Removal must not request a stop"); return false }
+        model.removeProject(item)
+        XCTAssertTrue(model.projects.isEmpty)
+        XCTAssertNil(model.discoveredPorts.first?.projectId)
+        XCTAssertEqual(model.discoveredPorts.first?.pid, listener.pid)
+    }
+
+    @MainActor
+    func testRequirementResultsExpireAndNoOpLaunchSettingsDoNotPublish() async throws {
+        let folder = try temporaryFolder()
+        var item = project(at: folder, port: 3500)
+        item.kind = .supabase
+        let model = try model(with: [item], in: folder, scanner: EmptyScan())
+        defer { model.stop() }
+        var changes = 0
+        let subscription = model.$projects.dropFirst().sink { _ in changes += 1 }
+        defer { subscription.cancel() }
+        model.saveLaunchSettings(for: item, command: item.commandTemplate, hostname: item.hostname, healthPath: item.healthPath)
+        XCTAssertEqual(changes, 0)
+        await model.checkRequirements(for: item)
+        XCTAssertNotNil(model.preflightResults[item.id])
+        var requirements = item.reliability
+        requirements.requiredEnvironmentKeys = ["LOCAL_MONITOR_MISSING_TEST_KEY"]
+        model.updateReliability(for: item, settings: requirements)
+        XCTAssertNil(model.preflightResults[item.id])
+        XCTAssertEqual(changes, 1)
+        model.saveLaunchSettings(for: item, command: "echo test", hostname: "test.localhost", healthPath: "/health")
+        XCTAssertEqual(changes, 2)
+    }
+
+    func testHTTPRedirectPolicyAndDevelopmentStorage() {
+        let url = URL(string: "http://localhost:3000")
+        XCTAssertTrue(ProjectHTTP.sameOrigin(url, URL(string: "http://localhost:3000/ok")))
+        XCTAssertFalse(ProjectHTTP.sameOrigin(url, URL(string: "http://localhost:3001")))
+        XCTAssertFalse(ProjectHTTP.sameOrigin(url, URL(string: "https://cdn.example.org")))
+        XCTAssertEqual(AppStoragePaths.directoryName(for: "dev.local.LocalMonitor"), "Local Monitor")
+        XCTAssertNotEqual(AppStoragePaths.directoryName(for: "dev.local.LocalMonitor.local"), "Local Monitor")
+    }
+
+    @MainActor
+    func testIdleRefreshPublicationCountIsIndependentOfLibrarySize() async throws {
+        let folder = try temporaryFolder()
+        let items = (0..<30).map { project(at: folder.appendingPathComponent("app\($0)"), port: 3900 + $0) }
+        for item in items { try FileManager.default.createDirectory(at: item.folderURL, withIntermediateDirectories: true) }
+        let model = try model(with: items, in: folder, scanner: EmptyScan())
+        defer { model.stop() }
+        let clock = ContinuousClock()
+        let first = await clock.measure { await model.refresh() }
+        for _ in 0..<100 where model.projectIdentities.count != items.count {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.projectIdentities.count, items.count)
+        var changes = 0
+        let subscription = model.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        let idle = await clock.measure { await model.refresh() }
+        print("Refresh for 30 projects, first \(first), idle \(idle), idle updates \(changes)")
+        XCTAssertEqual(changes, 0)
+    }
+
+    @MainActor
+    func testMissingDependencyShowsRecoveryWithoutEchoingTheLaunchCommand() async throws {
+        let folder = try temporaryFolder()
+        var web = project(at: folder, port: 4155)
+        web.commandTemplate = "PRIVATE_VALUE=example npm run dev"
+        web.reliability.dependencyProjectIDs = [UUID()]
+        let model = try model(with: [web], in: folder, scanner: EmptyScan())
+        await model.startProject(web)
+        let state = model.runtimeState(for: web)
+        XCTAssertEqual(state.status, .crashed)
+        let failure = try XCTUnwrap(state.lastFailure)
+        XCTAssertTrue(failure.contains("Project Settings"))
+        XCTAssertFalse(failure.contains("PRIVATE_VALUE"))
+    }
+
+    func testServerRetryIntervalAppliesOnlyToTheRespondingSite() async throws {
+        let retry = ServerRetryDates()
+        let url = try XCTUnwrap(URL(string: "http://localhost:3265"))
+        let request = ProjectFaviconLoader.request(for: url)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil,
+                                                     headerFields: ["Retry-After": "60"]))
+        await retry.record(response, for: request)
+        let blocked = await retry.canRequest(request)
+        let other = await retry.canRequest(ProjectFaviconLoader.request(for: try XCTUnwrap(URL(string: "http://localhost:3266"))))
+        XCTAssertFalse(blocked)
+        XCTAssertTrue(other)
+    }
+
     func testRecoveryPreservesTheOriginalAndKeepsValidProjectsAndGroups() throws {
         let directory = try temporaryFolder()
         let url = directory.appendingPathComponent("projects.json")
@@ -99,6 +486,7 @@ final class ProjectReviewRegressionTests: XCTestCase {
         }
         let auxiliary = [listener(21, 8080), listener(22, 9000)]
         XCTAssertNil(LocalMonitorModel.externalProcessToStop(for: project, in: auxiliary))
+        XCTAssertNil(LocalMonitorModel.externalProcessToStop(for: project, in: [listener(24, 5432)]))
         XCTAssertEqual(LocalMonitorModel.externalProcessToStop(for: project, in: auxiliary + [listener(23, 3000)])?.pid, 23)
         XCTAssertNil(LocalMonitorModel.externalProcessToStop(for: project, in: [listener(23, 3000), listener(24, 3000)]))
     }
@@ -217,6 +605,13 @@ final class ProjectReviewRegressionTests: XCTestCase {
     }
 }
 
+private struct FailureAfterMaintenanceCheck: PortScanning {
+    func scan(pids: Set<Int32>?, requireComplete: Bool) async throws -> [DiscoveredPort] {
+        if requireComplete { return [] }
+        throw PortScannerError.lsofFailed("Post-launch scan failed")
+    }
+}
+
 private struct FailedPortScan: PortScanning {
     func scan(pids: Set<Int32>?, requireComplete: Bool) async throws -> [DiscoveredPort] {
         throw PortScannerError.lsofFailed("Test scan failed")
@@ -249,4 +644,13 @@ private actor PausedPortScanner: PortScanning {
         gate?.resume()
         gate = nil
     }
+}
+
+private struct EmptyScan: PortScanning {
+    func scan(pids: Set<Int32>?, requireComplete: Bool) async throws -> [DiscoveredPort] { [] }
+}
+
+private struct FixedScan: PortScanning {
+    let ports: [DiscoveredPort]
+    func scan(pids: Set<Int32>?, requireComplete: Bool) async throws -> [DiscoveredPort] { ports }
 }

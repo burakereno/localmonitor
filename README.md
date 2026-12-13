@@ -30,18 +30,18 @@
 - **Project control** — start, stop, restart, and open local web projects from the menu bar
 - **Project Node versions** — selects an installed Node runtime from project version files or package requirements before starting a server
 - **Launch requirements** — checks package manager versions, dependency install fingerprints, and required environment keys before starting
-- **Dependent services** — starts configured project dependencies in order and waits for health; supports explicitly selected Compose services with healthchecks
+- **Dependent services** — starts projects in the order they depend on each other and waits for each service to respond. Selected Compose services must have health checks.
 - **Project resources** — displays CPU and memory for each project's process tree, with bounded history and sustained-usage warnings
 - **Failure diagnosis** — explains common startup errors and keeps a short, redacted failure history; automatic retries have backoff and a limit
 - **Port awareness** — detects listening localhost ports and maps them back to project folders when possible
 - **Framework detection** — detects Next.js, Astro, Hono, Vite, and other common local web app setups
-- **Project icons** — reads favicon links declared by running sites and local HTML/Astro layouts, including nested icon paths; downloaded icons are cached on disk so they remain available after restarting Local Monitor with the site offline
+- **Project icons** — looks for an icon in the project folder and local HTML or Astro layouts first. If none is available, Local Monitor checks the running site. Icons from other sites require enabling **External Site Icons** in Settings.
 - **Workspace apps** — detects runnable apps in npm workspace folders, lets you add other apps from a saved project's Workspace Apps button, and saves a separate working folder and launch command for each app
 - **Local hostnames** — supports customer addresses such as `mirayoga.localhost`; browser links, copied URLs, and HTTP health checks use the saved hostname
 - **Stable project ports** — stores each project's preferred port and warns when a process starts elsewhere
 - **Online / offline grouping** — keeps running projects separated from stopped projects
 - **Optional HTTP health checks** — allows 30 seconds for initial preparation and requires three consecutive failed checks before showing No Response; disabling checks uses listening ports only
-- **Cache cleanup** — shows framework cache size and cleans Next.js / Astro cache folders on demand
+- **Cache cleanup** — shows the cache size for Next.js and Astro. **Cache** keeps Astro’s `dist` folder. To remove the build output too, right-click the cache row, choose **Clean Cache and Delete dist…** and check the full path before confirming.
 - **Workspace groups** — start or stop saved groups of projects together
 - **Logs and quick actions** — copy localhost URLs, open in browser, inspect logs, and reveal folders
 - **One-click in-app updates** — checks GitHub releases, downloads the latest DMG, and installs it
@@ -63,7 +63,7 @@ Release downloads are Developer ID signed and notarized. Double-click Local Moni
 
 - macOS 14.0+
 - Xcode 16.0+
-- Swift Package Manager
+- Swift 6 and Swift Package Manager
 
 ### Steps
 
@@ -75,6 +75,16 @@ swift test
 ./scripts/build-app.sh
 open ".build/Local Monitor.app"
 ```
+
+Local builds use the **Local Monitor Development** folder under Application Support and Caches. The installed release keeps its **Local Monitor** folders. You can run both copies side by side. Use `./script/build_and_run.sh --verify` to launch this checkout’s debug bundle and `./script/build_and_run.sh --stop` to close it.
+
+## Project controls and privacy
+
+- Removing a project leaves external processes running. Stop a managed project before removing it. When you ask Local Monitor to stop an external process, check the folder, PID and port in the confirmation dialog.
+- New Vite, SvelteKit and Astro commands bind to `127.0.0.1`. For generated commands, turn on **Allow connections from the local network** in Launch Settings, save and restart. Existing commands keep their host settings. The project card shows when a listener accepts connections on all interfaces.
+- Restart waits for the saved port to open. With Health Checks enabled, it also waits for an HTTP success response. Check the project card or **Requirements, Diagnostics & Logs** if the project fails to start.
+- The log viewer shows the original server output. Copy masks common passwords, access tokens and authorization headers. Review the copied text before sharing it. The trash menu lets you clear the current log alone or include its archive.
+- The updater keeps a backup until the new app confirms its version, location and installation ID and its process is still running.
 
 ## Tech Stack
 
@@ -116,13 +126,17 @@ In **Settings → Projects → Requirements & Services**, choose required enviro
 
 `packageManager` and `devEngines.packageManager` version declarations are checked in the selected Node environment. Matching installed tools or cached Corepack versions are used through project-local shims, including nested script invocations. Normal Start does not download tools or change global package manager defaults. Missing versions explain how to install them.
 
-Open a project's **Requirements, Diagnostics & Logs** button to run a check or explicitly **Install Dependencies**. Installation is allowed only while the project is stopped, uses its workspace root, and preserves existing lockfiles with `npm ci`, pnpm/Bun frozen installs or Yarn immutable installs (classic Yarn uses frozen-lockfile). An installed Corepack may fetch a required manager during this explicit action. Cancel stops the owned command. Only successful installs record package/lockfile fingerprints and Node major; missing records are informational, while changed metadata or native-package runtime differences produce warnings. Installs performed outside Local Monitor cannot be certified automatically.
+Open a project's **Requirements, Diagnostics & Logs** button to run a check or explicitly **Install Dependencies**. Stop all projects that share the workspace first. Local Monitor checks for active listeners even when external port discovery is off. Only one installation can run per workspace. The installer preserves existing lockfiles with `npm ci`, pnpm/Bun frozen installs or Yarn immutable installs (classic Yarn uses frozen-lockfile). An installed Corepack may fetch a required manager during this explicit action. Cancel stops the owned command. Only successful installs record package/lockfile fingerprints and Node major; missing records are informational, while changed metadata or native-package runtime differences produce warnings. Installs performed outside Local Monitor cannot be certified automatically.
 
 Required keys configured in settings block Start when absent or empty; `.env.example` and `.env.sample` keys only produce informational suggestions in Requirements & Diagnostics and do not appear as warnings on project cards. Checks follow Next.js or Vite-style file precedence, the chosen mode and actual exported shell variables. Hono/Wrangler checks use the selected `.dev.vars` file exclusively when present and recognize `--env`. Leading literal assignments in a launch command override files and shell values; computed assignments produce a warning without executing the expression. `auto` recognizes standard dev/start/build commands, `NODE_ENV` assignments and `--mode`; select a mode explicitly for custom scripts. Checks report key names only and do not evaluate project configuration code or display/persist secret values.
 
-Project dependencies are checked for cycles and missing entries before anything starts. Backend health endpoints must respond before the frontend starts. Configure a useful Health Check Path for each dependency. Selected Compose services must have enabled healthchecks and use `docker compose up --detach --wait`; Docker/Compose must already be installed. Stopping a project cancels its pending startup but retains already-running shared dependencies and containers.
+Local Monitor checks for dependency cycles and missing projects before starting anything. The 128-project limit applies to the selected dependency chain. For local services, the same project process must own the expected port before and after a successful HTTP check. Configure the Health Check Path for each dependency, even if routine health checks are off. The check follows redirects within the same origin.
 
-Resources are sampled from one process snapshot per refresh, including child processes and avoiding duplicate PIDs. Each project retains at most 40 samples for the current app session; warnings require three high samples or sustained memory growth and have a notification cooldown. Stopped projects retain their last measurements. Resource warnings never kill projects. Automatic restarts use 2/4/8-second increasing delays (capped at 30 seconds), default to three retries in five minutes, and pause when that budget is exhausted. Start resets the budget; crashes more than five minutes apart do not consume the same budget. Stop cancels queued retries, preflights and pending dependency startup. Stop All also cancels the remainder of bulk startup, and stopping a dependency cancels pending parent chains.
+For containers, select Compose services with enabled health checks. Local Monitor runs `docker compose up --detach --wait`. Install Docker and Compose first. Stopping a project cancels its pending startup and leaves shared dependencies and containers running.
+
+Local Monitor takes one process snapshot per refresh, at most once every five seconds per project. It counts each child process once and retains up to 40 samples. Warnings require three high samples or five samples of sustained memory growth. The warning window resets when a project stops, the process changes or the gap between samples exceeds two minutes. Earlier samples remain on the chart. Warnings have a two-minute notification cooldown.
+
+Automatic restart waits 2, 4 and 8 seconds between attempts by default. The delay tops out at 30 seconds. The default limit is three retries in five minutes. Start resets the limit. Stop cancels queued retries, checks and pending dependency startup. Stop All cancels the rest of a batch. If a project survives an app relaunch and then exits unexpectedly, Local Monitor records the event without an exit code and applies the same retry limit.
 
 Project CPU and RAM notifications are independently opt-in under Settings → Notifications and default to off, including when updating from older versions. RAM alerts cover both sustained high usage and continuous memory growth. The main Notifications switch must also be on. Resource measurements and in-app warnings remain visible with notifications off; per-project thresholds are set under Requirements & Services. These settings apply to Local Monitor only.
 

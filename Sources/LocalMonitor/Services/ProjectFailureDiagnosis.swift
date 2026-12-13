@@ -7,7 +7,9 @@ struct ProjectFailureDiagnosis: Codable, Equatable {
     let recovery: String
 
     static func classify(logs: [String], exitCode: Int32) -> Self {
-        let lines = logs.suffix(100).map { String($0.prefix(2_048)).lowercased() }
+        let marker = logs.lastIndex { $0.hasPrefix("[Local Monitor] Starting ") }
+        let session = logs.dropFirst(marker.map { $0 + 1 } ?? 0)
+        let lines = session.suffix(100).map { String($0.prefix(2_048)).lowercased() }
         let text = lines.joined(separator: "\n")
         if text.contains("ebadengine") || lines.contains(where: { line in line.contains("node") && ["not supported", "unsupported engine", "requires node"].contains(where: line.contains) }) {
             return Self(kind: .node, title: "Node version is incompatible", recovery: "Check the project's Node declaration and select an installed matching version.")
@@ -51,7 +53,7 @@ struct ProjectFailureDiagnosis: Codable, Equatable {
 struct ProjectFailureRecord: Codable, Identifiable, Equatable {
     var id = UUID()
     var date = Date()
-    let exitCode: Int32
+    let exitCode: Int32?
     let diagnosis: ProjectFailureDiagnosis
 }
 

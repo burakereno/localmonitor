@@ -9,7 +9,7 @@ enum LocalMonitorPreview {
     static func makeModel() -> LocalMonitorModel {
         #if DEBUG
         if let directory = directory {
-            let defaults = UserDefaults.standard
+            let defaults = UserDefaults(suiteName: "LocalMonitor.preview.\(UUID().uuidString)") ?? .standard
             defaults.set(false, forKey: AppPreference.scanExternalPortsKey)
             defaults.set(false, forKey: AppPreference.notificationsKey)
             let manager = ProjectProcessManager(userDefaults: defaults, storageDirectoryURL: directory.appendingPathComponent("Logs"))

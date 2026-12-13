@@ -2,19 +2,14 @@ import SwiftUI
 
 struct ProjectLaunchSettingsView: View {
     let project: LocalProject
-    let onCommand: (String) -> Void
-    let onHostname: (String) -> Void
-    let onHealthPath: (String) -> Void
+    let onSave: (String, String, String) -> Void
     @State private var command: String
     @State private var hostname: String
     @State private var healthPath: String
 
-    init(project: LocalProject, onCommand: @escaping (String) -> Void,
-         onHostname: @escaping (String) -> Void, onHealthPath: @escaping (String) -> Void) {
+    init(project: LocalProject, onSave: @escaping (String, String, String) -> Void) {
         self.project = project
-        self.onCommand = onCommand
-        self.onHostname = onHostname
-        self.onHealthPath = onHealthPath
+        self.onSave = onSave
         _command = State(initialValue: project.commandTemplate)
         _hostname = State(initialValue: project.hostname)
         _healthPath = State(initialValue: project.healthPath)
@@ -28,6 +23,17 @@ struct ProjectLaunchSettingsView: View {
                 TextField("Command ({port} follows the saved port)", text: $command)
                     .font(.system(size: 11, design: .monospaced))
                     .onSubmit { save() }
+                if let enabled = ProjectDetector.sharesNetwork(command, for: project) {
+                    Toggle("Allow connections from the local network", isOn: Binding(
+                        get: { enabled },
+                        set: { share in
+                            command = command.replacingOccurrences(
+                                of: share ? "--host 127.0.0.1" : "--host 0.0.0.0",
+                                with: share ? "--host 0.0.0.0" : "--host 127.0.0.1"
+                            )
+                        }
+                    ))
+                }
                 TextField("Hostname", text: $hostname).onSubmit { save() }
                 if LocalHostname.normalize(hostname) == nil {
                     Text("Use localhost, a *.localhost name, or a loopback IP.")
@@ -49,8 +55,6 @@ struct ProjectLaunchSettingsView: View {
     private func save() {
         guard LocalHostname.normalize(hostname) != nil,
               !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        onCommand(command)
-        onHostname(hostname)
-        onHealthPath(healthPath)
+        onSave(command, hostname, healthPath)
     }
 }

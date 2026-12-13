@@ -157,14 +157,16 @@ struct ProjectEnvironmentChecker {
     }
 
     func shellPresence(for project: LocalProject) async throws -> [String: Bool] {
-        var keys = Set(project.reliability.validated.requiredEnvironmentKeys)
+        let required = Set(project.reliability.validated.requiredEnvironmentKeys)
+        var keys = required
         for name in [".env.example", ".env.sample"] {
             if let data = try ProjectMetadata.data(at: project.folderURL.appendingPathComponent(name), limit: 262_144) {
                 keys.formUnion(presence(in: String(decoding: data, as: UTF8.self)).keys)
             }
         }
         guard !keys.isEmpty else { return [:] }
-        let arguments = keys.sorted().prefix(256).map(ProjectNodeRuntime.quote).joined(separator: " ")
+        let prioritized = required.sorted() + keys.subtracting(required).sorted()
+        let arguments = prioritized.prefix(ProjectReliabilitySettings.maximumKeys).map(ProjectNodeRuntime.quote).joined(separator: " ")
         let command = """
         for lm_env_key in \(arguments); do
           if [[ "${(tP)lm_env_key}" == *export* ]]; then

@@ -27,7 +27,29 @@ if [[ -z "$APP_BUILD_NUMBER" || "$APP_BUILD_NUMBER" == "0" ]]; then
   APP_BUILD_NUMBER="1"
 fi
 
-pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+local_app() {
+  /usr/bin/swift - "$1" "$BUNDLE_ID" "$APP_BINARY" <<'SWIFT'
+import AppKit
+
+let arguments = CommandLine.arguments
+let expected = URL(fileURLWithPath: arguments[3]).resolvingSymlinksInPath()
+let matches = NSRunningApplication.runningApplications(withBundleIdentifier: arguments[2]).filter {
+    $0.executableURL?.resolvingSymlinksInPath() == expected && !$0.isTerminated
+}
+if arguments[1] == "verify" { exit(matches.isEmpty ? 1 : 0) }
+for app in matches {
+    guard app.terminate() else { exit(1) }
+    let deadline = Date().addingTimeInterval(8)
+    while !app.isTerminated && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+    if !app.isTerminated { exit(1) }
+}
+SWIFT
+}
+
+local_app stop
+if [[ "$MODE" == "--stop" ]]; then exit 0; fi
 
 cd "$ROOT_DIR"
 swift build
@@ -83,7 +105,11 @@ cat >"$INFO_PLIST" <<PLIST
 PLIST
 
 open_app() {
-  /usr/bin/open -n "$APP_BUNDLE"
+  if [[ -n "${LOCALMONITOR_PREVIEW_DIRECTORY:-}" ]]; then
+    /usr/bin/open -n "$APP_BUNDLE" --env "LOCALMONITOR_PREVIEW_DIRECTORY=$LOCALMONITOR_PREVIEW_DIRECTORY"
+  else
+    /usr/bin/open -n "$APP_BUNDLE"
+  fi
 }
 
 case "$MODE" in
@@ -104,10 +130,10 @@ case "$MODE" in
   --verify|verify)
     open_app
     sleep 1
-    pgrep -x "$APP_NAME" >/dev/null
+    local_app verify
     ;;
   *)
-    echo "usage: $0 [run|--debug|--logs|--telemetry|--verify]" >&2
+    echo "usage: $0 [run|--debug|--logs|--telemetry|--verify|--stop]" >&2
     exit 2
     ;;
 esac
