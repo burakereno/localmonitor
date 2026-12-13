@@ -16,12 +16,49 @@ struct ProjectServiceDependencyTests {
         #expect(throws: ProjectReliabilityError.self) { try ProjectDependencyGraph.order(for: frontend, projects: [frontend]) }
     }
 
-    @Test func waitsForActualReadinessAndHasADeadline() async throws {
+    @Test @MainActor func waitsForActualReadinessAndHasADeadline() async throws {
+        var now = ContinuousClock.now
+        var delays: [Duration] = []
         var attempts = 0
-        try await ProjectDependencyGraph.waitUntilReady(timeout: 1, interval: .milliseconds(5)) { attempts += 1; return attempts >= 3 }
+        try await ProjectDependencyGraph.waitUntilReady(timeout: 5, now: { now }, sleep: { delay in
+            delays.append(delay)
+            now = now.advanced(by: delay)
+        }) {
+            attempts += 1
+            return attempts >= 3
+        }
         #expect(attempts == 3)
-        await #expect(throws: ProjectReliabilityError.self) {
-            try await ProjectDependencyGraph.waitUntilReady(timeout: 0.02, interval: .milliseconds(5)) { false }
+        #expect(delays == [.seconds(1), .seconds(1)])
+
+        attempts = 0
+        delays = []
+        do {
+            try await ProjectDependencyGraph.waitUntilReady(timeout: 2.5, now: { now }, sleep: { delay in
+                delays.append(delay)
+                now = now.advanced(by: delay)
+            }) {
+                attempts += 1
+                return false
+            }
+            Issue.record("The dependency never became ready")
+        } catch is ProjectReliabilityError {
+            #expect(attempts == 3)
+            #expect(delays == [.seconds(1), .seconds(1), .milliseconds(500)])
+        }
+    }
+
+    @Test @MainActor func aLateHealthyReplyDoesNotStartTheDependentProject() async throws {
+        var now = ContinuousClock.now
+        do {
+            try await ProjectDependencyGraph.waitUntilReady(now: { now }, sleep: { _ in
+                Issue.record("The deadline has already passed")
+            }) {
+                now = now.advanced(by: .seconds(61))
+                return true
+            }
+            Issue.record("A late response cannot satisfy the readiness check")
+        } catch let ProjectReliabilityError.message(message) {
+            #expect(message.contains("60 seconds"))
         }
     }
 

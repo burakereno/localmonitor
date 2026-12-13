@@ -23,15 +23,24 @@ enum ProjectDependencyGraph {
         return ordered
     }
 
-    @MainActor static func waitUntilReady(timeout: TimeInterval = 60, interval: Duration = .seconds(1),
-                                probe: () async throws -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        repeat {
+    @MainActor static func waitUntilReady(
+        timeout: TimeInterval = 60,
+        interval: Duration = .seconds(1),
+        now: () -> ContinuousClock.Instant = { .now },
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        probe: () async throws -> Bool
+    ) async throws {
+        let deadline = now().advanced(by: .seconds(timeout))
+        while now() < deadline {
             try Task.checkCancellation()
-            if try await probe() { return }
-            try await Task.sleep(for: interval)
-        } while Date() < deadline
-        throw ProjectReliabilityError.message("A required service did not become healthy within \(Int(timeout)) seconds. Check its logs and health endpoint.")
+            let ready = try await probe()
+            try Task.checkCancellation()
+            let remaining = now().duration(to: deadline)
+            guard remaining > .zero else { break }
+            if ready { return }
+            try await sleep(min(interval, remaining))
+        }
+        throw ProjectReliabilityError.message("A required service did not become healthy within \(timeout.formatted()) seconds. Check its logs and health endpoint.")
     }
 }
 
