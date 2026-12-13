@@ -609,7 +609,10 @@ struct StatusPanelView: View {
                             reliabilitySettings: ProjectReliabilitySettingsView(
                                 project: project, projects: model.projects,
                                 onSave: { model.updateReliability(for: project, settings: $0) },
-                                onPackageManager: { model.updatePackageManager(for: project, packageManager: $0) }
+                                packageManager: binding(
+                                    get: { project.packageManager },
+                                    set: { model.updatePackageManager(for: project, packageManager: $0) }
+                                )
                             )
                         ) {
                             model.revealProject(project)

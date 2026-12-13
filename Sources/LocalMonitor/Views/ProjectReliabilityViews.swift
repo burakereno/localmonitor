@@ -5,14 +5,17 @@ struct ProjectReliabilitySettingsView: View {
     let project: LocalProject
     let projects: [LocalProject]
     let onSave: (ProjectReliabilitySettings) -> Void
-    let onPackageManager: @MainActor @Sendable (PackageManager) -> Void
+    let packageManager: Binding<PackageManager>
     @State private var settings: ProjectReliabilitySettings
     @State private var environmentKeys: String
     @State private var composeServices: String
 
     init(project: LocalProject, projects: [LocalProject], onSave: @escaping (ProjectReliabilitySettings) -> Void,
-         onPackageManager: @escaping @MainActor @Sendable (PackageManager) -> Void) {
-        self.project = project; self.projects = projects; self.onSave = onSave; self.onPackageManager = onPackageManager
+         packageManager: Binding<PackageManager>) {
+        self.project = project
+        self.projects = projects
+        self.onSave = onSave
+        self.packageManager = packageManager
         _settings = State(initialValue: project.reliability)
         _environmentKeys = State(initialValue: project.reliability.requiredEnvironmentKeys.joined(separator: ", "))
         _composeServices = State(initialValue: project.reliability.composeServices.joined(separator: ", "))
@@ -21,7 +24,7 @@ struct ProjectReliabilitySettingsView: View {
     var body: some View {
         DisclosureGroup("Requirements & Services") {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Package manager", selection: Binding(get: { project.packageManager }, set: onPackageManager)) {
+                Picker("Package manager", selection: packageManager) {
                     ForEach(PackageManager.allCases) { manager in Text(manager.displayName).tag(manager) }
                 }
                 Text("The package.json version pin is checked on Start. Standard dev/start commands follow this selection; edit custom commands in Launch Settings.")
@@ -114,7 +117,8 @@ struct ProjectReliabilityDetailView: View {
                     } else {
                         Button("Install Dependencies") { Task { await model.installDependencies(for: project) } }
                             .disabled(![.stopped, .crashed, .portBusy].contains(model.runtimeState(for: project).status)
-                                || model.isInstallingNode(for: project))
+                                || model.isInstallingNode(for: project) || model.isInstallingDependencies(for: project)
+                                || model.checkingProjects.contains(project.id) || model.cleanRestartStates[project.id]?.isActive == true)
                             .help("Installs with the project's package manager. A matching manager version may be downloaded through Corepack.")
                     }
                 }
