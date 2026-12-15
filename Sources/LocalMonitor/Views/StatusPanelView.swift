@@ -218,48 +218,8 @@ struct StatusPanelView: View {
     @ViewBuilder
     private func projectCards(for projects: [LocalProject]) -> some View {
         ForEach(projects) { project in
-            ProjectCardView(
-                project: project,
-                state: model.runtimeState(for: project),
-                identity: model.projectIdentities[project.id],
-                preflight: model.preflightResults[project.id],
-                conflict: model.conflictOwner(for: project),
-                cleanRestartState: model.cleanRestartStates[project.id],
-                cacheState: model.cacheStates[project.id],
-                sharesNetwork: model.portIndex.networkProjects.contains(project.id),
-                resourceState: model.resourceStates[project.id],
-                isInstalling: model.isInstallingDependencies(for: project),
-                nodeInstallation: model.nodeInstallationStates[project.id],
-                nodeInstallDisabled: !model.nodeInstallationTasks.isEmpty || model.checkingProjects.contains(project.id)
-                    || ![.stopped, .crashed, .portBusy].contains(model.runtimeState(for: project).status),
-                browserHostnames: model.browserHostnames(for: project)
-            ) {
-                Task { await model.startProject(project) }
-            } onStop: {
-                model.stopProject(project)
-            } onRestart: {
-                Task { await model.restartProject(project) }
-            } onCleanRestart: { includeOutput in
-                Task { await model.cleanRestartProject(project, includingBuildOutput: includeOutput) }
-            } onOpen: {
-                model.openObservedPort(project)
-            } onOpenHostname: { hostname in
-                model.openBrowserHostname(project, hostname: hostname)
-            } onCopyURL: {
-                model.copyObservedURL(project)
-            } onLogs: {
-                model.selectedLogProjectID = project.id
-            } onWorkspaceApps: {
-                model.showWorkspaceApps(for: project)
-            } onUseCompatibleNode: {
-                Task { await model.useCompatibleNode(for: project) }
-            } onInstallNode: {
-                Task { await model.installNode(for: project) }
-            } onCancelNodeInstallation: {
-                model.cancelNodeInstallation(for: project)
-            }
-            .equatable()
-            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+            ProjectCardRow(model: model, project: project)
+                .transition(.opacity.combined(with: .scale(scale: 0.985)))
         }
     }
 
@@ -1626,5 +1586,57 @@ private struct AboutCardView: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.green)
         }
+    }
+}
+
+// A lazy row can outlive its ForEach closure while a server starts.
+// Observe changes here and let the equatable card skip unrelated updates.
+private struct ProjectCardRow: View {
+    @ObservedObject var model: LocalMonitorModel
+    let project: LocalProject
+
+    var body: some View {
+        let state = model.runtimeState(for: project)
+        ProjectCardView(
+            project: project,
+            state: state,
+            identity: model.projectIdentities[project.id],
+            preflight: model.preflightResults[project.id],
+            conflict: model.conflictOwner(for: project),
+            cleanRestartState: model.cleanRestartStates[project.id],
+            cacheState: model.cacheStates[project.id],
+            sharesNetwork: model.portIndex.networkProjects.contains(project.id),
+            resourceState: model.resourceStates[project.id],
+            isInstalling: model.isInstallingDependencies(for: project),
+            nodeInstallation: model.nodeInstallationStates[project.id],
+            nodeInstallDisabled: !model.nodeInstallationTasks.isEmpty || model.checkingProjects.contains(project.id)
+                || ![.stopped, .crashed, .portBusy].contains(state.status),
+            browserHostnames: model.browserHostnames(for: project)
+        ) {
+            Task { await model.startProject(project) }
+        } onStop: {
+            model.stopProject(project)
+        } onRestart: {
+            Task { await model.restartProject(project) }
+        } onCleanRestart: { includeOutput in
+            Task { await model.cleanRestartProject(project, includingBuildOutput: includeOutput) }
+        } onOpen: {
+            model.openObservedPort(project)
+        } onOpenHostname: { hostname in
+            model.openBrowserHostname(project, hostname: hostname)
+        } onCopyURL: {
+            model.copyObservedURL(project)
+        } onLogs: {
+            model.selectedLogProjectID = project.id
+        } onWorkspaceApps: {
+            model.showWorkspaceApps(for: project)
+        } onUseCompatibleNode: {
+            Task { await model.useCompatibleNode(for: project) }
+        } onInstallNode: {
+            Task { await model.installNode(for: project) }
+        } onCancelNodeInstallation: {
+            model.cancelNodeInstallation(for: project)
+        }
+        .equatable()
     }
 }
