@@ -1,13 +1,15 @@
 import SwiftUI
 
 struct ProjectNodeInstallationView: View {
-    let requirement: ProjectNodeRequirement?
+    let preflight: PreflightResult?
     let state: ProjectNodeInstallationState?
     let disabled: Bool
+    let onUseCompatible: () -> Void
     let onInstall: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
+        let requirement = preflight?.missingNodeRequirement
         if requirement != nil || state != nil {
             VStack(alignment: .leading, spacing: 6) {
                 if state?.isRunning == true {
@@ -18,15 +20,20 @@ struct ProjectNodeInstallationView: View {
                         Button("Cancel", action: onCancel).controlSize(.small)
                     }
                 } else if let requirement {
-                    Text("Node.js \(requirement.selector) is required by \(requirement.source.lastPathComponent).")
+                    Text("Node.js \(requirement.selector) from \(requirement.source.lastPathComponent) is missing.")
                         .font(.caption).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button(action: onInstall) {
-                        Label("Install Node.js \(requirement.selector)", systemImage: "arrow.down.circle")
+                    ViewThatFits(in: .horizontal) {
+                        HStack { actions(for: requirement) }.fixedSize()
+                        VStack(alignment: .leading, spacing: 6) { actions(for: requirement) }
                     }
                     .controlSize(.small)
                     .disabled(disabled)
-                    .help("Downloads a matching Node.js version using fnm or nvm, then checks this project's requirements.")
+                    if preflight?.compatibleNodeVersion != nil {
+                        Text("This profile remembers your choice. Change it in Requirements & Services.")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 if let state, !state.isRunning {
                     Text(state.message)
@@ -37,6 +44,19 @@ struct ProjectNodeInstallationView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder private func actions(for requirement: ProjectNodeRequirement) -> some View {
+        if let version = preflight?.compatibleNodeVersion {
+            Button(action: onUseCompatible) {
+                Label("Use Installed Node.js \(version.description)", systemImage: "checkmark.circle")
+            }
+            .help("Allow compatible Node.js versions for this profile and check its requirements again.")
+        }
+        Button(action: onInstall) {
+            Label("Install Node.js \(requirement.selector)", systemImage: "arrow.down.circle")
+        }
+        .help("Downloads a matching Node.js version using fnm or nvm, then checks this project's requirements.")
     }
 
     private var messageColor: Color {

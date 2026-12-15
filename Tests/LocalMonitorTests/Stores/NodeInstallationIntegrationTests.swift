@@ -4,6 +4,43 @@ import Testing
 
 @MainActor
 struct NodeInstallationIntegrationTests {
+    @Test func usingCompatibleNodePersistsOnlyForThisProfileAndRechecksWithoutInstalling() async throws {
+        let fixture = try ReliabilityFixture(); defer { fixture.cleanup() }
+        try fixture.write(".nvmrc", "22.12.0\n")
+        try fixture.write("package.json", #"{"engines":{"node":">=22.12.0"}}"#)
+        _ = try fixture.node("22.23.2")
+        var project = fixture.project()
+        project.kind = .supabase
+        var sibling = project
+        sibling.id = UUID()
+        sibling.port += 1
+        let suite = "CompatibleNode-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite)); defer { defaults.removePersistentDomain(forName: suite) }
+        let model = makeModel(fixture, projects: [project, sibling], defaults: defaults)
+        defer { model.stop() }
+        let oldSettings = try JSONDecoder().decode(ProjectReliabilitySettings.self, from: Data("{}".utf8))
+        #expect(!oldSettings.allowCompatibleNode)
+        await model.checkRequirements(for: project)
+        #expect(model.preflightResults[project.id]?.compatibleNodeVersion == NodeVersion(22, 23, 2))
+        model.setState(for: project.id, status: .crashed, message: model.preflightResults[project.id]?.summary)
+        model.nodeInstaller = ProjectNodeInstaller(execute: { _, _ in
+            Issue.record("Using an installed runtime must not invoke the installer.")
+            throw CancellationError()
+        })
+        await model.useCompatibleNode(for: project)
+        #expect(model.runtimeState(for: project).status == .stopped)
+        #expect(model.preflightResults[project.id]?.isClear == true)
+        #expect(model.preflightResults[project.id]?.launchEnvironment?.nodeVersion == NodeVersion(22, 23, 2))
+        #expect(!model.processManager.isRunning(projectId: project.id))
+        let saved = ProjectStore(storageDirectoryURL: fixture.root.appendingPathComponent("projects")).load().projects
+        #expect(saved.first { $0.id == project.id }?.reliability.allowCompatibleNode == true)
+        #expect(saved.first { $0.id == sibling.id }?.reliability.allowCompatibleNode == false)
+        #expect(try String(contentsOf: fixture.root.appendingPathComponent(".nvmrc"), encoding: .utf8) == "22.12.0\n")
+        model.updateReliability(for: project, settings: oldSettings)
+        await model.checkRequirements(for: project)
+        #expect(model.preflightResults[project.id]?.missingNodeRequirement?.selector == "22.12.0")
+    }
+
     @Test func installsRechecksAndClearsTheBlockedStateWithoutStartingAServer() async throws {
         let fixture = try ReliabilityFixture(); defer { fixture.cleanup() }
         try fixture.write(".nvmrc", "24.18.0\n")

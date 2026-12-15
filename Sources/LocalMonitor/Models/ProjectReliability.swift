@@ -4,6 +4,7 @@ struct ProjectReliabilitySettings: Codable, Equatable {
     static let maximumKeys = 256
     var requiredEnvironmentKeys: [String] = []
     var environmentMode = "auto"
+    var allowCompatibleNode = false
     var dependencyProjectIDs: [UUID] = []
     var composeServices: [String] = []
     var memoryWarningMB = 2_048
@@ -14,13 +15,14 @@ struct ProjectReliabilitySettings: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case requiredEnvironmentKeys, environmentMode, dependencyProjectIDs, composeServices
-        case memoryWarningMB, cpuWarningPercent, maximumRestarts
+        case memoryWarningMB, cpuWarningPercent, maximumRestarts, allowCompatibleNode
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         requiredEnvironmentKeys = try values.decodeIfPresent([String].self, forKey: .requiredEnvironmentKeys) ?? []
         environmentMode = try values.decodeIfPresent(String.self, forKey: .environmentMode) ?? "auto"
+        allowCompatibleNode = try values.decodeIfPresent(Bool.self, forKey: .allowCompatibleNode) ?? false
         dependencyProjectIDs = try values.decodeIfPresent([UUID].self, forKey: .dependencyProjectIDs) ?? []
         composeServices = try values.decodeIfPresent([String].self, forKey: .composeServices) ?? []
         memoryWarningMB = try values.decodeIfPresent(Int.self, forKey: .memoryWarningMB) ?? 2_048

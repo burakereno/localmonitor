@@ -20,13 +20,26 @@ extension LocalMonitorModel {
         nodeInstallationTasks[project.id] != nil
     }
 
-    func installNode(for project: LocalProject) async {
-        guard !Task.isCancelled, projects.contains(where: { $0.id == project.id }),
-              let requirement = preflightResults[project.id]?.missingNodeRequirement,
-              nodeInstallationTasks.isEmpty, !checkingProjects.contains(project.id),
-              !isInstallingDependencies(for: project), maintenanceRequests[project.id] == nil,
-              [.stopped, .crashed, .portBusy].contains(runtimeState(for: project).status),
-              !processManager.isRunning(projectId: project.id) else { return }
+    private func canChangeNode(for project: LocalProject) -> Bool {
+        !Task.isCancelled && nodeInstallationTasks.isEmpty && !checkingProjects.contains(project.id)
+            && !isInstallingDependencies(for: project) && maintenanceRequests[project.id] == nil
+            && projectLaunchRequests[project.id] == nil
+            && [.stopped, .crashed, .portBusy].contains(runtimeState(for: project).status)
+            && !processManager.isRunning(projectId: project.id)
+    }
+
+    func useCompatibleNode(for input: LocalProject) async {
+        guard let project = projects.first(where: { $0.id == input.id }), canChangeNode(for: project),
+              preflightResults[project.id]?.compatibleNodeVersion != nil else { return }
+        var settings = project.reliability
+        settings.allowCompatibleNode = true
+        updateReliability(for: project, settings: settings)
+        await checkRequirements(for: project)
+    }
+
+    func installNode(for input: LocalProject) async {
+        guard let project = projects.first(where: { $0.id == input.id }), canChangeNode(for: project),
+              let requirement = preflightResults[project.id]?.missingNodeRequirement else { return }
 
         let installer = nodeInstaller
         let resolver = preflightChecker.nodeRuntimeResolver

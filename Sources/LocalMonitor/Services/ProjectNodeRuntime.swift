@@ -3,7 +3,7 @@ import Foundation
 enum NodeRuntimeError: LocalizedError {
     case unsupported(String)
     case invalidFile(String)
-    case unavailable(ProjectNodeRequirement)
+    case unavailable(ProjectNodeRequirement, compatible: NodeVersion? = nil)
 
     var errorDescription: String? {
         switch self {
@@ -11,7 +11,10 @@ enum NodeRuntimeError: LocalizedError {
             return "Unsupported Node.js version declaration: \(value). Use a stable numeric version or semver range."
         case .invalidFile(let path):
             return "Cannot read a Node.js version from \(path)."
-        case .unavailable(let requirement):
+        case .unavailable(let requirement, let compatible):
+            if let compatible {
+                return "Node.js \(requirement.selector) is missing. On the project card, use installed Node.js \(compatible) or install \(requirement.selector)."
+            }
             return "Node.js \(requirement.selector) required by \(requirement.source.path) is not installed. Install a matching version with your Node version manager, then start again."
         }
     }
@@ -61,6 +64,8 @@ struct ProjectNodeRuntime: Equatable {
     let version: NodeVersion
     let requirement: ProjectNodeRequirement
 
+    var usesCompatibleVersion = false
+
     /// Login-shell startup may reset PATH; apply the project selection afterwards.
     func command(_ command: String) -> String {
         let message = "[Local Monitor] Node.js \(version) (\(executable.path)); requested \(requirement.selector) by \(requirement.source.path)"
@@ -81,7 +86,7 @@ struct ProjectNodeRuntimeResolver {
     /// Supplying directories disables machine discovery, keeping integration tests isolated.
     var candidateDirectories: [URL]?
 
-    func resolve(in folder: URL) async throws -> ProjectNodeRuntime? {
+    func resolve(in folder: URL, allowCompatible: Bool = false) async throws -> ProjectNodeRuntime? {
         guard let requirement = try ProjectNodeRequirement.read(in: folder) else { return nil }
         let range: NodeVersionRange
         do {
@@ -107,23 +112,50 @@ struct ProjectNodeRuntimeResolver {
         }
 
         var visited = Set<String>()
-        var matches: [ProjectNodeRuntime] = []
-        let deadline = Date().addingTimeInterval(20)
+        let pin = try? NodeVersion(requirement.selector)
+        var bestMatch: ProjectNodeRuntime?
+        var alternatives: [ProjectNodeRuntime] = []
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
         for directory in directories.prefix(256) {
             try Task.checkCancellation()
-            guard Date() < deadline else { throw ProjectReliabilityError.message("Node runtime discovery timed out. Check the installed runtime paths and try again.") }
+            guard ContinuousClock.now < deadline else { throw ProjectReliabilityError.message("Node runtime discovery timed out. Check the installed runtime paths and try again.") }
             // Retain the bin directory of the actual installation, not an fnm multishell/shim.
             let executable = directory.appendingPathComponent("node").resolvingSymlinksInPath()
             guard FileManager.default.isExecutableFile(atPath: executable.path),
                   visited.insert(executable.path).inserted,
-                  let runtime = await runtime(of: executable, requirement: requirement),
-                  range.contains(runtime.version) else { continue }
-            matches.append(runtime)
+                  let runtime = await runtime(of: executable, requirement: requirement) else { continue }
+            try Task.checkCancellation()
+            if let pin {
+                if runtime.version == pin { return runtime }
+                if runtime.version.major == pin.major && runtime.version > pin { alternatives.append(runtime) }
+            } else if range.contains(runtime.version), bestMatch.map({ $0.version < runtime.version }) ?? true {
+                bestMatch = runtime
+            }
         }
-        guard let selected = matches.max(by: { $0.version < $1.version }) else {
+        try Task.checkCancellation()
+        if let bestMatch { return bestMatch }
+
+        // Only a missing exact pin can offer an alternative. Reuse the same discovery pass.
+        guard !alternatives.isEmpty, let engines = try? nearestEngineRange(in: folder),
+              var compatible = alternatives.filter({ engines.contains($0.version) }).max(by: { $0.version < $1.version }) else {
             throw NodeRuntimeError.unavailable(requirement)
         }
-        return selected
+        guard allowCompatible else {
+            throw NodeRuntimeError.unavailable(requirement, compatible: compatible.version)
+        }
+        compatible.usesCompatibleVersion = true
+        return compatible
+    }
+
+    private func nearestEngineRange(in folder: URL) throws -> NodeVersionRange? {
+        for directory in ProjectMetadata.ancestors(of: folder) {
+            guard let package = try ProjectMetadata.package(at: directory), let engines = package["engines"] else { continue }
+            guard let declarations = engines as? [String: Any] else { return nil }
+            guard let node = declarations["node"] else { continue }
+            guard let range = node as? String else { return nil }
+            return try NodeVersionRange(range)
+        }
+        return nil
     }
 
     private func runtime(of executable: URL, requirement: ProjectNodeRequirement) async -> ProjectNodeRuntime? {

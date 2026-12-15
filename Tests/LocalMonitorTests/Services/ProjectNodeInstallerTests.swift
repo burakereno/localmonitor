@@ -51,6 +51,23 @@ struct ProjectNodeInstallerTests {
         }
     }
 
+    @Test func explicitInstallStillRequiresTheExactPinWhenAnAlternativeExists() async throws {
+        let fixture = try ReliabilityFixture(); defer { fixture.cleanup() }
+        try fixture.write(".nvmrc", "22.12.0\n")
+        try fixture.write("package.json", #"{"engines":{"node":"^22.12.0"}}"#)
+        let existing = try fixture.node("22.23.2")
+        let resolver = ProjectNodeRuntimeResolver(candidateDirectories: [existing.executable.deletingLastPathComponent()])
+        let requirement = try #require(try ProjectNodeRequirement.read(in: fixture.root))
+        let installer = ProjectNodeInstaller(execute: { command, _ in
+            #expect(command.contains("22.12.0"))
+            _ = try fixture.node("22.12.0")
+            return ShellResult(status: 0, stdout: "", stderr: "")
+        })
+        let runtime = try await installer.install(requirement, in: fixture.root, resolver: resolver)
+        #expect(runtime.version == NodeVersion(22, 12, 0))
+        #expect(!runtime.usesCompatibleVersion)
+    }
+
     @Test func doesNotInstallAfterThePinChanges() async throws {
         let fixture = try ReliabilityFixture(); defer { fixture.cleanup() }
         try fixture.write(".nvmrc", "24.18.0\n")

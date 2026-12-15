@@ -116,13 +116,17 @@ Local Monitor selects the highest matching installed stable Node version. It dis
 
 The selected Node directory is applied after login-shell initialization to both the package-manager preflight check and the server command. Logs show the selected version, executable, and declaration file. Projects without a declaration keep their existing environment, and custom launch commands are preserved. Commands that explicitly replace PATH or invoke an absolute Node executable retain that explicit override.
 
+If an exact pin is missing, the project card and **Requirements & Diagnostics** can offer **Use Installed Node.js** with a version number. Local Monitor offers the newest installed stable version that is newer than the pin, has the same major version and satisfies the nearest `package.json` → `engines.node` range. For example, a project pinned to `22.12.0` with `engines.node` set to `>=22.12.0` can use `22.23.2`. Without a readable, supported range, the pin stays in effect.
+
+Click **Use Installed Node.js** to save this choice for the current profile and check its requirements again. Click **Start** when ready. Local Monitor checks the versions on each launch and prefers the exact pin whenever it is installed. To change the preference, open **Projects → Requirements & Services**, toggle **Use a compatible installed Node.js version** and click **Save Requirements & Services**. The option is off by default and leaves project files and your shell settings unchanged.
+
 If the requested version is unavailable, the project card and Requirements & Diagnostics show **Install Node.js**. Click once to download a matching runtime through an existing **fnm** or **nvm** installation. Exact pins install that version; ranges and standard LTS aliases select a matching stable release from the official Node.js release index. Installation shows progress, supports cancellation and retry, and automatically checks requirements afterwards. It does not start the project; press Start when ready. If neither manager is available, the error explains how to proceed.
 
 Ordinary Start and Check Requirements never download Node runtimes. Installation does not edit project pins or shell configuration, or explicitly change your Node manager's default version. Other installed Node versions remain available.
 
 ## Requirements, Services and Diagnostics
 
-In **Settings → Projects → Requirements & Services**, choose required environment key names, the environment mode, project dependencies, Compose services, resource thresholds and retry limits. Old saved projects keep safe defaults and need no migration. Changing the package manager updates standard dev/start commands; custom commands remain editable in Launch Settings.
+In **Projects → Requirements & Services**, choose required environment key names, the environment mode, project dependencies, Compose services, resource thresholds and retry limits. Old saved projects keep safe defaults and need no migration. Changing the package manager updates standard dev/start commands; custom commands remain editable in Launch Settings.
 
 `packageManager` and `devEngines.packageManager` version declarations are checked in the selected Node environment. Matching installed tools or cached Corepack versions are used through project-local shims, including nested script invocations. Normal Start does not download tools or change global package manager defaults. Missing versions explain how to install them.
 

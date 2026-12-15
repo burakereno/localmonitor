@@ -8,6 +8,7 @@ struct PreflightChecker {
     func check(_ project: LocalProject) async -> PreflightResult {
         var issues: [PreflightIssue] = []
         var launchEnvironment: ProjectLaunchEnvironment?
+        var compatibleNodeVersion: NodeVersion?
         let fileManager = FileManager.default
 
         if !fileManager.fileExists(atPath: project.path) {
@@ -29,7 +30,11 @@ struct PreflightChecker {
                                                                           packageResolver: packageRuntimeResolver)
             launchEnvironment = environment
             if let node = environment.node {
-                issues.append(PreflightIssue(severity: .info, message: "Node \(node.version) selected from \(node.requirement.source.lastPathComponent)."))
+                let source = node.requirement.source.lastPathComponent
+                let message = node.usesCompatibleVersion
+                    ? "Using installed Node.js \(node.version) for the \(node.requirement.selector) pin in \(source)."
+                    : "Node \(node.version) selected from \(source)."
+                issues.append(PreflightIssue(severity: .info, message: message))
             }
             if let package = environment.package {
                 issues.append(PreflightIssue(severity: .info, message: "\(package.manager.rawValue) \(package.version) selected."))
@@ -38,9 +43,10 @@ struct PreflightChecker {
                 issues.append(PreflightIssue(severity: .error, message: "\(project.packageManager.displayName) not found"))
             }
             issues += try dependencyInstallation.issues(for: project, environment: environment)
-        } catch NodeRuntimeError.unavailable(let requirement) {
-            issues.append(PreflightIssue(severity: .error,
-                message: NodeRuntimeError.unavailable(requirement).localizedDescription, missingNode: requirement))
+        } catch NodeRuntimeError.unavailable(let requirement, let compatible) {
+            compatibleNodeVersion = compatible
+            let error = NodeRuntimeError.unavailable(requirement, compatible: compatible)
+            issues.append(PreflightIssue(severity: .error, message: error.localizedDescription, missingNode: requirement))
         } catch {
             issues.append(PreflightIssue(severity: .error, message: error.localizedDescription))
         }
@@ -57,7 +63,8 @@ struct PreflightChecker {
             issues.append(PreflightIssue(severity: .error, message: "Command missing"))
         }
 
-        return PreflightResult(issues: issues, launchEnvironment: launchEnvironment)
+        return PreflightResult(issues: issues, launchEnvironment: launchEnvironment,
+                               compatibleNodeVersion: compatibleNodeVersion)
     }
 
     private func commandExists(_ command: String, environment: ProjectLaunchEnvironment) async -> Bool {

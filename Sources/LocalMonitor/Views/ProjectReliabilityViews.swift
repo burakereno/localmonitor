@@ -29,6 +29,11 @@ struct ProjectReliabilitySettingsView: View {
                 }
                 Text("The package.json version pin is checked on Start. Standard dev/start commands follow this selection; edit custom commands in Launch Settings.")
                     .font(.caption).foregroundStyle(.secondary)
+                Toggle("Use a compatible installed Node.js version", isOn: $settings.allowCompatibleNode)
+                    .toggleStyle(.checkbox)
+                Text("If the pinned version is missing, allow a newer release in the same major version. It must match engines.node in package.json.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 TextField("Required environment keys (DATABASE_URL, API_URL)", text: $environmentKeys)
                     .accessibilityLabel("Required environment keys")
                 TextField("Environment mode (auto, development, staging)", text: $settings.environmentMode)
@@ -124,12 +129,13 @@ struct ProjectReliabilityDetailView: View {
                 }
             }.controlSize(.small)
             ProjectNodeInstallationView(
-                requirement: model.preflightResults[project.id]?.missingNodeRequirement,
+                preflight: model.preflightResults[project.id],
                 state: model.nodeInstallationStates[project.id],
                 disabled: !model.nodeInstallationTasks.isEmpty || model.checkingProjects.contains(project.id)
                     || model.isInstallingDependencies(for: project)
                     || model.cleanRestartStates[project.id]?.isActive == true
                     || ![.stopped, .crashed, .portBusy].contains(model.runtimeState(for: project).status),
+                onUseCompatible: { Task { await model.useCompatibleNode(for: project) } },
                 onInstall: { Task { await model.installNode(for: project) } },
                 onCancel: { model.cancelNodeInstallation(for: project) }
             )
@@ -139,7 +145,7 @@ struct ProjectReliabilityDetailView: View {
             if model.checkingProjects.contains(project.id) { ProgressView("Checking…").controlSize(.small) }
             if let result = model.preflightResults[project.id] {
                 if result.issues.isEmpty { Label("Requirements clear", systemImage: "checkmark.circle").foregroundStyle(.green) }
-                ForEach(result.issues) { issue in
+                ForEach(result.issues.filter { $0.missingNode == nil }) { issue in
                     Label(issue.message, systemImage: symbol(issue.severity))
                         .foregroundStyle(color(issue.severity)).font(.caption).textSelection(.enabled)
                 }

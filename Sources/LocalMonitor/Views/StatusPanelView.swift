@@ -251,6 +251,8 @@ struct StatusPanelView: View {
                 model.selectedLogProjectID = project.id
             } onWorkspaceApps: {
                 model.showWorkspaceApps(for: project)
+            } onUseCompatibleNode: {
+                Task { await model.useCompatibleNode(for: project) }
             } onInstallNode: {
                 Task { await model.installNode(for: project) }
             } onCancelNodeInstallation: {

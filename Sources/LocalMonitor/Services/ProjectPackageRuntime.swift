@@ -65,7 +65,8 @@ struct ProjectLaunchEnvironment: Equatable {
 
     static func prepare(_ project: LocalProject, nodeResolver: ProjectNodeRuntimeResolver = .init(),
                         packageResolver: ProjectPackageRuntimeResolver = .init(), allowDownload: Bool = false) async throws -> Self {
-        let node = try await nodeResolver.resolve(in: project.folderURL)
+        let node = try await nodeResolver.resolve(in: project.folderURL,
+                                                  allowCompatible: project.reliability.allowCompatibleNode)
         let package = project.kind == .supabase ? nil : try await packageResolver.resolve(project, node: node, allowDownload: allowDownload)
         var observed: NodeVersion?
         if node == nil, project.kind != .supabase {

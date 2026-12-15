@@ -24,6 +24,7 @@ struct ProjectCardView: View, Equatable {
     let onCopyURL: () -> Void
     let onLogs: () -> Void
     let onWorkspaceApps: () -> Void
+    let onUseCompatibleNode: () -> Void
     let onInstallNode: () -> Void
     let onCancelNodeInstallation: () -> Void
 
@@ -151,10 +152,14 @@ struct ProjectCardView: View, Equatable {
             }
 
             ProjectNodeInstallationView(
-                requirement: preflight?.missingNodeRequirement, state: nodeInstallation,
+                preflight: preflight, state: nodeInstallation,
                 disabled: nodeInstallDisabled || isPreparing || cleanRestartState?.isActive == true,
-                onInstall: onInstallNode, onCancel: onCancelNodeInstallation
+                onUseCompatible: onUseCompatibleNode, onInstall: onInstallNode, onCancel: onCancelNodeInstallation
             )
+            if let node = preflight?.launchEnvironment?.node, node.usesCompatibleVersion {
+                Label("Using installed Node.js \(node.version.description)", systemImage: "checkmark.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             if let preflight, preflight.issues.contains(where: { $0.severity != .info && $0.missingNode == nil }) {
                 Text(preflight.issues.filter { $0.severity != .info && $0.missingNode == nil }.map(\.message).joined(separator: " · "))

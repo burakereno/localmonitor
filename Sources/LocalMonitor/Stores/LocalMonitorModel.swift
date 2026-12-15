@@ -1243,6 +1243,13 @@ final class LocalMonitorModel: ObservableObject {
             || previous.packageManager != updated.packageManager || previous.reliability != updated.reliability
             || previous.kind != updated.kind || previous.healthURL != updated.healthURL {
             clearMaintenanceFailure(for: project.id)
+            if previous.reliability.allowCompatibleNode != updated.reliability.allowCompatibleNode {
+                nodeInstallationStates.removeValue(forKey: project.id)
+                if let result = preflightResults[project.id], result.missingNodeRequirement != nil,
+                   runtimeStates[project.id]?.status == .crashed, runtimeStates[project.id]?.lastFailure == result.summary {
+                    setState(for: project.id, status: .stopped)
+                }
+            }
             preflightResults.removeValue(forKey: project.id)
             pendingBrowserOpens.remove(project.id)
             cancelReliabilityOperations(for: project.id)

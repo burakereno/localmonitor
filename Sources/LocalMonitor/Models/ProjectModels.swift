@@ -614,6 +614,8 @@ struct PreflightResult: Equatable {
     var issues: [PreflightIssue]
     var launchEnvironment: ProjectLaunchEnvironment? = nil
 
+    var compatibleNodeVersion: NodeVersion? = nil
+
     var missingNodeRequirement: ProjectNodeRequirement? {
         issues.compactMap(\.missingNode).first
     }

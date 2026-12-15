@@ -80,6 +80,74 @@ struct ProjectNodeRuntimeTests {
         #expect(preflight.summary.contains("22.23.4"))
     }
 
+    @Test func offersCompatibleNodeOnlyWithConsentAndStillPrefersThePin() async throws {
+        let fixture = try RuntimeFixture()
+        defer { fixture.cleanup() }
+        try fixture.write(".nvmrc", "22.12.0\n")
+        try fixture.write("package.json", #"{"engines":{"node":">=22.12.0"}}"#)
+        let bins = try ["24.21.0", "22.19.0", "22.23.2", "26.8.2"].map { try fixture.runtime($0) }
+        var resolver = ProjectNodeRuntimeResolver(candidateDirectories: bins)
+        var project = fixture.project()
+        let strict = await PreflightChecker(nodeRuntimeResolver: resolver).check(project)
+        #expect(!strict.isClear)
+        #expect(strict.missingNodeRequirement?.selector == "22.12.0")
+        #expect(strict.compatibleNodeVersion == NodeVersion(22, 23, 2))
+        #expect(strict.launchEnvironment == nil)
+
+        project.reliability.allowCompatibleNode = true
+        let result = await PreflightChecker(nodeRuntimeResolver: resolver).check(project)
+        #expect(result.isClear)
+        #expect(result.compatibleNodeVersion == nil)
+        let environment = try #require(result.launchEnvironment)
+        #expect(environment.node?.version == NodeVersion(22, 23, 2))
+        #expect(environment.node?.requirement.selector == "22.12.0")
+        #expect(result.summary.contains("22.23.2") && result.summary.contains("22.12.0"))
+        let probe = try await Shell.run("/bin/zsh", arguments: ["-lc", environment.command("node --version")])
+        #expect(probe.stdout.split(whereSeparator: \.isNewline).last == "v22.23.2")
+        resolver.candidateDirectories = bins + [try fixture.runtime("22.12.0")]
+        let pinned = try await ProjectLaunchEnvironment.prepare(project, nodeResolver: resolver, allowDownload: true)
+        #expect(pinned.node?.version == NodeVersion(22, 12, 0))
+    }
+
+    @Test(arguments: [
+        ("22.12.0", ">=22.12.0", "24.21.0"),
+        ("22.12.0", ">=20", "22.11.0"),
+        ("22.12.0", ">=22 <22.22", "22.23.2"),
+        ("22.12.0", "22.12.0", "22.23.2"),
+        ("22.12.0", "unsupported", "22.23.2"),
+        ("22.12.0", "", "22.23.2"),
+        ("22.12", ">=22.12", "22.23.2"),
+        ("lts/jod", ">=22.12", "22.23.2")
+    ])
+    func neverOffersOrUsesAnUnverifiedAlternative(_ input: (String, String, String)) async throws {
+        let fixture = try RuntimeFixture()
+        defer { fixture.cleanup() }
+        try fixture.write(".node-version", input.0)
+        try fixture.write("package.json", input.1.isEmpty ? "{}" : #"{"engines":{"node":"\#(input.1)"}}"#)
+        let resolver = ProjectNodeRuntimeResolver(candidateDirectories: [try fixture.runtime(input.2)])
+        var project = fixture.project()
+        for enabled in [false, true] {
+            project.reliability.allowCompatibleNode = enabled
+            let check = await PreflightChecker(nodeRuntimeResolver: resolver).check(project)
+            #expect(check.missingNodeRequirement?.selector == input.0)
+            #expect(check.compatibleNodeVersion == nil)
+            #expect(!check.isClear)
+        }
+    }
+
+    @Test func inheritedPinRespectsTheNearestEngineOnEveryLaunch() async throws {
+        let fixture = try RuntimeFixture()
+        defer { fixture.cleanup() }
+        try fixture.write("package.json", #"{"volta":{"node":"22.12.0"},"engines":{"node":"^22.12.0"}}"#)
+        try fixture.write("apps/site/package.json", #"{"engines":{"node":">=22.12.0 <22.20"}}"#)
+        let resolver = ProjectNodeRuntimeResolver(candidateDirectories: try ["22.18.1", "22.23.2"].map { try fixture.runtime($0) })
+        let folder = fixture.root.appendingPathComponent("apps/site")
+        let node = try await resolver.resolve(in: folder, allowCompatible: true)
+        #expect(node?.version == NodeVersion(22, 18, 1))
+        try fixture.write("apps/site/package.json", #"{"engines":{"node":"^24"}}"#)
+        await #expect(throws: NodeRuntimeError.self) { try await resolver.resolve(in: folder, allowCompatible: true) }
+    }
+
     @Test func managerShimsResolveToTheActualInstallation() async throws {
         let fixture = try RuntimeFixture()
         defer { fixture.cleanup() }
